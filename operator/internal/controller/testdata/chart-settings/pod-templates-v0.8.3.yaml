@@ -1,0 +1,607 @@
+# Source: aerolvm/templates/cluster.yaml
+# The pod templates the operator stamps per node (P2): one source for each
+# role's containers, volumes and security settings, the same Helm partials
+# single mode uses.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: t-pod-templates
+  labels:
+    app.kubernetes.io/name: aerolvm
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/version: "v0.8.3"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: aerolvm-0.1.0
+data:
+  server: |
+    metadata:
+      labels:
+        app.kubernetes.io/instance: t
+    spec:
+      
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      # A server hands off Raft leadership and a gateway drains on SIGTERM (C8).
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: agent
+          image: ghcr.io/aerol-ai/aerolvm:v0.8.3
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -eu
+              # This node's settings and the cluster files its setup container
+              # wrote, loaded as systemd loads them on a VM.
+              # The pod's own settings beat both files, as sandboxd's own loader
+              # has it: the operator sets some per start (a server's gossip
+              # address is its pod IP now, where cluster.env keeps its DNS name).
+              pod_env="$(export -p)"
+              set -a
+              . /etc/sandboxd/sandboxd.env
+              [ -s /etc/sandboxd/cluster.env ] && . /etc/sandboxd/cluster.env
+              set +a
+              eval "$pod_env"
+              # sandboxd cannot change the mode of a volume's own root (C5), so
+              # its database lives one folder down.
+              mkdir -p /var/lib/sandboxd/db
+              exec sandboxd
+          env:
+            # A server holds the admin token: `sandboxd init` writes the admin
+            # login from it, and peers check it. The operator made it.
+            - name: SB_PAT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: aerolvm-admin
+                  key: token
+            - { name: SB_API_HOST, value: "0.0.0.0" }
+            - { name: SB_API_PORT, value: "21212" }
+            - { name: SB_DB_PATH, value: /var/lib/sandboxd/db/state.db }
+            - { name: SB_CREDENTIAL_ENCRYPTION_KEY_PATH, value: /var/lib/sandboxd/credential_encryption.key }
+            - { name: SB_TOOLBOX_BINARY_PATH, value: /usr/local/bin/toolboxd }
+            - { name: SB_MOUNTS_ROOT, value: /var/lib/sandboxd/mounts }
+            - { name: SB_MOUNTS_CRED_DIR, value: /run/sandboxd }
+            # It runs no sandbox: no engine to reach, no firewall to write (C2).
+            - { name: SB_CONTAINER_ENGINE, value: containerd }
+            - { name: SB_DOCKER_ENABLED, value: "false" }
+            - { name: SB_ENABLE_NETWORK_RULES, value: "false" }
+            # Asking a server for the owner on every routed request costs the
+            # servers by traffic; the cache costs them by sandbox (E3).
+            - { name: SB_CLUSTER_OWNER_CACHE, value: "true" }
+            # As on the workers (edge.exposeTCP).
+            - { name: SB_EXPOSE_TCP, value: "false" }
+            - { name: SB_ENABLE_CADDY, value: "false" }
+          ports:
+            - { name: api, containerPort: 21212 }
+            - { name: raft, containerPort: 7000 }
+            - { name: gossip, containerPort: 7001 }
+            - { name: gossip-udp, containerPort: 7001, protocol: UDP }
+            - { name: internal, containerPort: 7002 }
+            - { name: join, containerPort: 7003 }
+          readinessProbe:
+            httpGet: { path: /ready, port: api }
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: etc, mountPath: /etc/sandboxd }
+            - { name: state, mountPath: /var/lib/sandboxd }
+            - { name: run, mountPath: /run/sandboxd }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: etc, emptyDir: {} }
+        - { name: state, emptyDir: {} }
+        - { name: run, emptyDir: {} }
+        - { name: tmp, emptyDir: {} }
+  gateway: |
+    metadata:
+      labels:
+        app.kubernetes.io/instance: t
+    spec:
+      
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+        # The edge binds 443 as a non-root user: a namespaced sysctl
+        # Kubernetes counts as safe, allowed under `restricted`.
+        sysctls:
+          - { name: net.ipv4.ip_unprivileged_port_start, value: "0" }
+      # A server hands off Raft leadership and a gateway drains on SIGTERM (C8).
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: agent
+          image: ghcr.io/aerol-ai/aerolvm:v0.8.3
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -eu
+              # This node's settings and the cluster files its setup container
+              # wrote, loaded as systemd loads them on a VM.
+              # The pod's own settings beat both files, as sandboxd's own loader
+              # has it: the operator sets some per start (a server's gossip
+              # address is its pod IP now, where cluster.env keeps its DNS name).
+              pod_env="$(export -p)"
+              set -a
+              . /etc/sandboxd/sandboxd.env
+              [ -s /etc/sandboxd/cluster.env ] && . /etc/sandboxd/cluster.env
+              set +a
+              eval "$pod_env"
+              # sandboxd cannot change the mode of a volume's own root (C5), so
+              # its database lives one folder down.
+              mkdir -p /var/lib/sandboxd/db
+              # Caddy's admin API first, as on the worker (finding F15).
+              for _ in $(seq 1 60); do
+                perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => shift) or exit 1' /run/aerolvm-caddy/admin.sock 2>/dev/null && break
+                sleep 1
+              done
+              exec sandboxd
+          env:
+            - { name: SB_API_HOST, value: "0.0.0.0" }
+            - { name: SB_API_PORT, value: "21212" }
+            - { name: SB_DB_PATH, value: /var/lib/sandboxd/db/state.db }
+            - { name: SB_CREDENTIAL_ENCRYPTION_KEY_PATH, value: /var/lib/sandboxd/credential_encryption.key }
+            - { name: SB_TOOLBOX_BINARY_PATH, value: /usr/local/bin/toolboxd }
+            - { name: SB_MOUNTS_ROOT, value: /var/lib/sandboxd/mounts }
+            - { name: SB_MOUNTS_CRED_DIR, value: /run/sandboxd }
+            # It runs no sandbox: no engine to reach, no firewall to write (C2).
+            - { name: SB_CONTAINER_ENGINE, value: containerd }
+            - { name: SB_DOCKER_ENABLED, value: "false" }
+            - { name: SB_ENABLE_NETWORK_RULES, value: "false" }
+            # Asking a server for the owner on every routed request costs the
+            # servers by traffic; the cache costs them by sandbox (E3).
+            - { name: SB_CLUSTER_OWNER_CACHE, value: "true" }
+            # As on the workers (edge.exposeTCP).
+            - { name: SB_EXPOSE_TCP, value: "false" }
+            # The gateway serves sandbox links by SNI with no per-sandbox Caddy
+            # writes (C11, plans/ingress-proxy-routing.md), and SSH. Its SNI route
+            # asks the route responder through the edge's aerolvm_route layer4
+            # handler: a pod has no resolver route for *.rt.internal, so routing
+            # turns on only when the edge has the handler, and is refused at once
+            # otherwise (the gateway then keeps per-sandbox Caddy routes, #1997).
+            # The pod runs without root, so it writes no kernel host-port rules;
+            # no Service publishes the host-port range anyway.
+            - { name: SB_INGRESS_PROXY_ROUTING, value: "true" }
+            - { name: SB_INGRESS_DIAL, value: aerolvm_route }
+            - { name: SB_HOSTPORT_FORWARDING, value: "false" }
+            - { name: SB_ENABLE_SSH_GATEWAY, value: "true" }
+            - { name: SB_ENABLE_CADDY, value: "true" }
+            - { name: SB_DOMAIN, value: "aerolvm.test" }
+            - { name: SB_PUBLIC_HOST, value: "aerolvm.test" }
+            - { name: SB_INGRESS_ADVERTISE_HOST, value: "aerolvm.test" }
+            - { name: SB_CADDY_ADMIN_URL, value: "unix:///run/aerolvm-caddy/admin.sock" }
+            - { name: SB_CADDY_SERVER_ID, value: srv0 }
+            - { name: SB_L4_TLS_LISTEN, value: ":443" }
+            - { name: SB_L4_TLS_FALLBACK, value: "127.0.0.1:8443" }
+            - { name: SB_TLS_CERT_WATCH_FILE, value: /etc/aerolvm/tls/tls.crt }
+          ports:
+            - { name: api, containerPort: 21212 }
+            - { name: raft, containerPort: 7000 }
+            - { name: gossip, containerPort: 7001 }
+            - { name: gossip-udp, containerPort: 7001, protocol: UDP }
+            - { name: internal, containerPort: 7002 }
+            - { name: join, containerPort: 7003 }
+            - { name: ssh, containerPort: 2220 }
+          readinessProbe:
+            httpGet: { path: /ready, port: api }
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: etc, mountPath: /etc/sandboxd }
+            - { name: state, mountPath: /var/lib/sandboxd }
+            - { name: run, mountPath: /run/sandboxd }
+            - { name: tmp, mountPath: /tmp }
+            - { name: edge-cert, mountPath: /etc/aerolvm/tls, readOnly: true }
+            - { name: caddy-admin, mountPath: /run/aerolvm-caddy }
+        - name: edge
+          image: ghcr.io/aerol-ai/aerolvm-edge:v0.8.3
+          imagePullPolicy: IfNotPresent
+          args: ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+          # The Caddyfile takes its admin address from this (edge-config.yaml).
+          env:
+            - { name: AEROL_CADDY_ADMIN, value: "unix//run/aerolvm-caddy/admin.sock|0220" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          ports:
+            - { name: https, containerPort: 443 }
+          resources:
+            limits:
+              cpu: 250m
+              memory: 256Mi
+            requests:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - { name: edge-config, mountPath: /etc/caddy, readOnly: true }
+            - { name: edge-tls, mountPath: /etc/aerolvm/tls, readOnly: true }
+            - { name: edge-data, mountPath: /data }
+            - { name: edge-state, mountPath: /config }
+            - { name: caddy-admin, mountPath: /run/aerolvm-caddy }
+      volumes:
+        - { name: etc, emptyDir: {} }
+        - { name: state, emptyDir: {} }
+        - { name: run, emptyDir: {} }
+        - { name: tmp, emptyDir: {} }
+        - name: edge-config
+          configMap:
+            name: t-edge
+        - name: edge-tls
+          secret:
+            secretName: t-edge-tls
+            items:
+              - { key: tls.crt, path: tls.crt }
+              - { key: tls.key, path: tls.key }
+        - name: edge-cert
+          secret:
+            secretName: t-edge-tls
+            items:
+              - { key: tls.crt, path: tls.crt }
+        - { name: edge-data, emptyDir: {} }
+        - { name: edge-state, emptyDir: {} }
+        # Caddy's admin socket (aerolvm.caddyAdminDir): the edge and the agent
+        # mount it, both uid 65532, and this pod runs no sandbox, so the folder
+        # stays as the kubelet makes it.
+        - { name: caddy-admin, emptyDir: {} }
+  worker: |
+    metadata:
+      labels:
+        app.kubernetes.io/instance: t
+    spec:
+      # No Kubernetes API rights (plan §8.7, wall 4).
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The edge container is not root, and Kubernetes gives a non-root
+      # container no ambient capabilities, so port 443 is opened to every
+      # user in the pod's network instead (a namespaced sysctl Kubernetes
+      # counts as safe).
+      securityContext:
+        sysctls:
+          - { name: net.ipv4.ip_unprivileged_port_start, value: "0" }
+      terminationGracePeriodSeconds: 30
+      # The worker is the last pod the kubelet removes (§8.1). Its machine,
+      # zone and size come from its pool, which the operator stamps.
+      priorityClassName: t-worker
+      initContainers:
+        # Checks the machine this pod landed on before anything starts (P10):
+        # cgroup v2, the kernel version and br_netfilter. Every machine is
+        # checked, a machine added later included. A failure stops the pod
+        # here, its last log line naming each problem and its fix; the
+        # kubelet keeps that line as the termination message, and the
+        # operator shows it on the worker's AerolNode. Needs no rights.
+        - name: preflight
+          image: ghcr.io/aerol-ai/aerolvm:v0.8.3
+          imagePullPolicy: IfNotPresent
+          command: ["sandboxd", "preflight", "--pod"]
+          terminationMessagePolicy: FallbackToLogsOnError
+          # The agent's settings that decide which runtimes it offers, so the
+          # report ends with what this worker will offer (_runtimes.tpl).
+          # Settings only, no secret.
+          env:
+            - { name: SB_HOST_RUNTIMES, value: "docker,gvisor" }
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # Requests equal limits, as in every container here: the pod stays
+          # Guaranteed (S3).
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { cpu: 100m, memory: 64Mi }
+      containers:
+        - name: runtime
+          image: ghcr.io/aerol-ai/aerolvm-runtime:v0.8.3
+          imagePullPolicy: IfNotPresent
+          # Privileged: it builds sandboxes (cgroups, namespaces, gVisor).
+          # No liveness probe: restarting this container ends every sandbox.
+          securityContext:
+            privileged: true
+          resources:
+            limits:
+              cpu: "2"
+              memory: 4Gi
+            requests:
+              cpu: "2"
+              memory: 4Gi
+          env:
+            # sandboxd's ownership lease (C7). When it runs out the supervisor
+            # freezes the sandboxes it fences, even with sandboxd down; that is
+            # what lets a machine the operator says is gone fail over at its
+            # lease limit instead of after the grace (C19).
+            - { name: SB_OWNERSHIP_LEASE_FILE, value: /run/aerolvm/ownership-lease }
+          volumeMounts:
+            - { name: containerd, mountPath: /var/lib/containerd }
+            - { name: state, mountPath: /var/lib/sandboxd }
+            - { name: run-containerd, mountPath: /run/containerd }
+            - { name: run-aerolvm, mountPath: /run/aerolvm }
+            - { name: run-sandboxd, mountPath: /run/sandboxd }
+            - { name: toolbox, mountPath: /opt/aerolvm/toolbox }
+            # The network namespaces the agent makes, where containerd starts
+            # sandboxes in them. Bidirectional, so the supervisor's unmount
+            # when the pod ends reaches the machine; left mounted there, they
+            # keep the pod in Terminating (finding F8).
+            - { name: netns, mountPath: /run/netns, mountPropagation: Bidirectional }
+        - name: agent
+          image: ghcr.io/aerol-ai/aerolvm:v0.8.3
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -eu
+              # The runtime container's containerd socket and the cgroup it
+              # set up for sandboxes, both on shared folders.
+              for _ in $(seq 1 120); do
+                [ -S /run/containerd/containerd.sock ] && [ -s /run/aerolvm/cgroup-parent ] && break
+                sleep 1
+              done
+              [ -s /run/aerolvm/cgroup-parent ] || { echo "agent: the runtime container did not start" >&2; exit 1; }
+              SB_CONTAINERD_CGROUP_PARENT="$(cat /run/aerolvm/cgroup-parent)"
+              export SB_CONTAINERD_CGROUP_PARENT
+              # containerd bind-mounts toolboxd into each sandbox from the
+              # runtime container, so it must be on a shared folder. Replaced
+              # by rename: running sandboxes keep the copy they started with.
+              cp /usr/local/bin/toolboxd /opt/aerolvm/toolbox/.toolboxd.new
+              mv -f /opt/aerolvm/toolbox/.toolboxd.new /opt/aerolvm/toolbox/toolboxd
+              mkdir -p /var/lib/sandboxd/mounts /run/sandboxd
+              chmod 0700 /var/lib/sandboxd/mounts /run/sandboxd
+              # Caddy's admin socket folder, open to everyone as the kubelet
+              # makes an emptyDir: Caddy's, and closed to every other user, before
+              # sandboxd starts a WASM worker in this container. Owner first:
+              # Caddy may be making its socket there now.
+              chown 65532:65532 /run/aerolvm-caddy
+              chmod 0750 /run/aerolvm-caddy
+              # Caddy's admin API first, as systemd orders the two on a VM:
+              # sandboxd sets caddy-l4 up on :443 when it starts, and after a
+              # failure tries again only on the first TCP exposure, so an
+              # install that exposes only HTTP ports would never serve :443
+              # (finding F15).
+              for _ in $(seq 1 60); do
+                perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => shift) or exit 1' /run/aerolvm-caddy/admin.sock 2>/dev/null && break
+                sleep 1
+              done
+              # This node's settings and the cluster files its setup container
+              # wrote (join --files-only, F14), loaded as systemd loads them on
+              # a VM.
+              # The pod's own settings beat both files, as sandboxd's own loader
+              # has it: the operator sets some per start (a server's gossip
+              # address is its pod IP now, where cluster.env keeps its DNS name).
+              pod_env="$(export -p)"
+              set -a
+              . /etc/sandboxd/sandboxd.env
+              [ -s /etc/sandboxd/cluster.env ] && . /etc/sandboxd/cluster.env
+              set +a
+              eval "$pod_env"
+              exec sandboxd
+          env:
+            - name: SB_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            # Written after each ownership answer from the leader, for the
+            # runtime container's supervisor (C7, C19).
+            - { name: SB_OWNERSHIP_LEASE_FILE, value: /run/aerolvm/ownership-lease }
+            - { name: SB_API_HOST, value: "0.0.0.0" }
+            - { name: SB_API_PORT, value: "21212" }
+            - { name: SB_DB_PATH, value: /var/lib/sandboxd/state.db }
+            - { name: SB_TOOLBOX_BINARY_PATH, value: /opt/aerolvm/toolbox/toolboxd }
+            - { name: SB_TOOLBOX_MOUNT_PATH, value: /usr/local/bin/toolboxd }
+            - { name: SB_TOOLBOX_PORT, value: "2280" }
+            - { name: SB_ENABLE_NETWORK_RULES, value: "true" }
+            - { name: SB_MOUNTS_ROOT, value: /var/lib/sandboxd/mounts }
+            - { name: SB_MOUNTS_CRED_DIR, value: /run/sandboxd }
+            # Where the runtime container writes the sandboxes' cgroup parent
+            # each time it starts. A restart of the runtime container alone
+            # moves the parent; sandboxd reads this again on each new connection
+            # to containerd and starts again to follow it. Split hears the same
+            # from its root helper.
+            - { name: SB_CONTAINERD_CGROUP_PARENT_FILE, value: /run/aerolvm/cgroup-parent }
+            - { name: SB_HOST_RUNTIMES, value: "docker,gvisor" }
+            # The runtime image's aerolvm-runsc restores a moved gVisor sandbox.
+            - { name: SB_GVISOR_CHECKPOINT_MOVES, value: "true" }
+            - { name: SB_CONTAINER_ENGINE, value: containerd }
+            - { name: SB_CONTAINERD_SOCKET, value: /run/containerd/containerd.sock }
+            - { name: SB_CONTAINERD_NAMESPACE, value: aerolvm }
+            - { name: SB_CONTAINERD_NATIVE_NETNS_POOL_ENABLED, value: "true" }
+            # No Docker in the pod (C2).
+            - { name: SB_DOCKER_ENABLED, value: "false" }
+            - { name: SB_DISK_FLOOR_RATIO, value: "0.20" }
+            - { name: SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT, value: "true" }
+            # Per-owner usage counters on /v1/metrics (C20), read from each
+            # sandbox's cgroup under SB_CONTAINERD_CGROUP_PARENT.
+            - { name: SB_USAGE_METRICS_ENABLED, value: "true" }
+            
+            # The egress container's user, by number (C6).
+            - { name: SB_EGRESS_GATEWAY_USER, value: "65532" }
+            # No Service publishes the host-port range (the gateways publish 443
+            # and SSH), so a protocol=tcp expose answers with a URL that reaches
+            # nothing from outside: refuse it, unless edge.exposeTCP opens it for
+            # clients inside the cluster. http and tls go through 443.
+            - { name: SB_EXPOSE_TCP, value: "false" }
+            # A domain install's settings (scripts/install.sh), with the
+            # certificate from a file Caddy loads and sandboxd watches (C25).
+            - { name: SB_ENABLE_CADDY, value: "true" }
+            - { name: SB_DOMAIN, value: "aerolvm.test" }
+            - { name: SB_PUBLIC_HOST, value: "aerolvm.test" }
+            - { name: SB_CADDY_ADMIN_URL, value: "unix:///run/aerolvm-caddy/admin.sock" }
+            - { name: SB_CADDY_SERVER_ID, value: srv0 }
+            - { name: SB_L4_TLS_LISTEN, value: ":443" }
+            - { name: SB_L4_TLS_FALLBACK, value: "127.0.0.1:8443" }
+            - { name: SB_TLS_CERT_WATCH_FILE, value: /etc/aerolvm/tls/tls.crt }
+            # The internet reaches 443 through the edge Service, and
+            # so does a sandbox's traffic to the public name; the pod's own
+            # ports stay closed to sandboxes (C24).
+            - { name: SB_SANDBOX_NODE_INGRESS, value: "false" }
+          ports:
+            - { name: api, containerPort: 21212 }
+          # Ready while sandboxd can serve (C1). No liveness probe: a
+          # restart of this container is safe but never needed for health.
+          readinessProbe:
+            httpGet: { path: /ready, port: api }
+            periodSeconds: 5
+          resources:
+            limits:
+              cpu: 500m
+              memory: 1Gi
+            requests:
+              cpu: 500m
+              memory: 1Gi
+          volumeMounts:
+            # containerd's root too: containerd's client library, inside
+            # sandboxd, mounts an image's snapshot to read its users (S2).
+            - { name: containerd, mountPath: /var/lib/containerd }
+            - { name: state, mountPath: /var/lib/sandboxd }
+            - { name: run-containerd, mountPath: /run/containerd }
+            - { name: run-aerolvm, mountPath: /run/aerolvm }
+            - { name: run-sandboxd, mountPath: /run/sandboxd }
+            - { name: toolbox, mountPath: /opt/aerolvm/toolbox }
+            - { name: etc, mountPath: /etc/sandboxd }
+            # The CNI host-local plugin's record of the addresses it gave
+            # out. In the container's own filesystem it was lost on an agent
+            # restart, and the next warm slot got a running sandbox's
+            # address again, cutting that sandbox off (found on kind).
+            - { name: cni-state, mountPath: /var/lib/cni }
+            # Kubernetes allows Bidirectional only in privileged containers.
+            - { name: netns, mountPath: /run/netns, mountPropagation: Bidirectional }
+            # The certificate alone, to see it change: sandboxd never
+            # needs the key.
+            - { name: edge-cert, mountPath: /etc/aerolvm/tls, readOnly: true }
+            # Caddy's admin socket. sandboxd only connects to it, which a
+            # read-only mount allows. In split, split-folders (root) has set the
+            # folder, so the agent mounts it read only: no root process writes in
+            # a folder the agent writes. In single the agent sets it itself.
+            - { name: caddy-admin, mountPath: /run/aerolvm-caddy }
+        - name: edge
+          image: ghcr.io/aerol-ai/aerolvm-edge:v0.8.3
+          imagePullPolicy: IfNotPresent
+          # AerolVM's Caddy for sandbox links and the API over HTTPS. Its
+          # own container, so a sandboxd restart never cuts an open
+          # connection. Non-root, no rights, read-only root disk.
+          args: ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+          # The Caddyfile takes its admin address from this (edge-config.yaml).
+          env:
+            - { name: AEROL_CADDY_ADMIN, value: "unix//run/aerolvm-caddy/admin.sock|0220" }
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - { name: https, containerPort: 443 }
+          resources:
+            limits:
+              cpu: 250m
+              memory: 256Mi
+            requests:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - { name: edge-config, mountPath: /etc/caddy, readOnly: true }
+            - { name: edge-tls, mountPath: /etc/aerolvm/tls, readOnly: true }
+            - { name: edge-data, mountPath: /data }
+            - { name: edge-state, mountPath: /config }
+            - { name: caddy-admin, mountPath: /run/aerolvm-caddy }
+        - name: egress
+          image: ghcr.io/aerol-ai/aerolvm:v0.8.3
+          imagePullPolicy: IfNotPresent
+          # The hostname-filtering gateway without systemd (C6): its own
+          # process in the pod's network, as uid 65532 with two rights. A
+          # container that starts as that user would get neither: Kubernetes
+          # puts added capabilities in the bounding set only, never ambient.
+          # So it starts as root with just enough to hand itself over, and
+          # setpriv drops to 65532 keeping exactly NET_ADMIN and
+          # NET_BIND_SERVICE, as the systemd unit's AmbientCapabilities does.
+          command:
+            - setpriv
+            - --reuid=65532
+            - --regid=65532
+            - --clear-groups
+            - --inh-caps=-all,+net_admin,+net_bind_service
+            - --ambient-caps=-all,+net_admin,+net_bind_service
+            - --bounding-set=-all,+net_admin,+net_bind_service
+            - /usr/local/bin/sandboxd
+            - egress-gateway
+          env:
+            - { name: SB_EGRESS_PEER_CGROUP, value: none }
+            - { name: SB_EGRESS_STATE_DIR, value: /var/lib/aerolvm-egress }
+            # The gateway dials for sandboxes itself, so it must refuse the
+            # same addresses sandboxd's firewall does (C24).
+            
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN", "NET_BIND_SERVICE", "SETUID", "SETGID", "SETPCAP"]
+          resources:
+            limits:
+              cpu: 100m
+              memory: 128Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - { name: run-aerolvm, mountPath: /run/aerolvm }
+            - { name: egress-state, mountPath: /var/lib/aerolvm-egress }
+      volumes:
+        - name: containerd
+          emptyDir: {}
+        - name: state
+          emptyDir: {}
+        - { name: run-containerd, emptyDir: {} }
+        - { name: run-aerolvm, emptyDir: {} }
+        - { name: run-sandboxd, emptyDir: {} }
+        - { name: toolbox, emptyDir: {} }
+        - { name: cni-state, emptyDir: {} }
+        - { name: netns, emptyDir: {} }
+        - { name: egress-state, emptyDir: {} }
+        # /etc/sandboxd: the node's settings and cluster files, written by the
+        # setup container the operator adds.
+        - { name: etc, emptyDir: {} }
+        - name: edge-config
+          configMap:
+            name: t-edge
+        # Mounted by key, so a Secret that gains other keys (a DNS token)
+        # never reaches a pod; aerolvm k8s verify checks this (C25).
+        - name: edge-tls
+          secret:
+            secretName: t-edge-tls
+            items:
+              - { key: tls.crt, path: tls.crt }
+              - { key: tls.key, path: tls.key }
+        - name: edge-cert
+          secret:
+            secretName: t-edge-tls
+            items:
+              - { key: tls.crt, path: tls.crt }
+        - { name: edge-data, emptyDir: {} }
+        - { name: edge-state, emptyDir: {} }
+        # Caddy's admin socket (aerolvm.caddyAdminDir): the edge and the agent
+        # mount it, no other container.
+        - { name: caddy-admin, emptyDir: {} }

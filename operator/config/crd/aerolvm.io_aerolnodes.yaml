@@ -177,6 +177,8 @@ spec:
                   moved:
                     description: Moved counts the sandboxes moved to other workers.
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   nodeDeleted:
                     description: NodeDeleted is set once the node left the AerolVM
@@ -186,6 +188,8 @@ spec:
                     description: Remaining counts the sandboxes still placed on the
                       node.
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   startedAt:
                     format: date-time
@@ -219,6 +223,8 @@ spec:
               sandboxes:
                 description: Sandboxes is how many sandboxes run on it.
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               state:
                 type: string

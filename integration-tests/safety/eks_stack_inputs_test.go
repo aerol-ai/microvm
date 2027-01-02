@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -406,6 +407,36 @@ func TestEKSStackInputCheck(t *testing.T) {
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
 		{name: "an update that keeps managed mode off", request: "Update", props: map[string]string{"MaxWorkers": "9"}, old: map[string]string{"MaxWorkers": "6"},
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		// The identity file (check_identity_file, #2819): managed mode only,
+		// on a release whose CLI has k8s install --identity-file.
+		{name: "an identity file in managed mode", props: identityInputs(nil)},
+		{name: "an identity file without managed mode", props: map[string]string{"IdentityFileS3Uri": "s3://my-bucket/aerolvm/identity.yaml", "AerolvmVersion": "0.8.4"},
+			want: []string{"IdentityFileS3Uri is for managed mode (ApiUrl set) only"}, refuse: []string{"cannot take an identity file"}},
+		{name: "an identity file on a release without --identity-file", props: identityInputs(map[string]string{"AerolvmVersion": "0.8.2"}),
+			want: []string{"AerolVM 0.8.2 cannot take an identity file", "needs a release newer than 0.8.3"}},
+		{name: "an identity file on the last release without it", props: identityInputs(map[string]string{"AerolvmVersion": "0.8.3"}),
+			want: []string{"AerolVM 0.8.3 cannot take an identity file"}},
+		{name: "managed mode with no identity file passes", props: managedInputs(nil), refuse: []string{"IdentityFileS3Uri"}},
+		// The object itself, before anything paid is made.
+		{name: "an identity file that does not exist", props: identityInputs(nil), aws: map[string]any{"identity_object": "missing"},
+			want: []string{"IdentityFileS3Uri s3://my-bucket/aerolvm/identity.yaml does not exist"}},
+		{name: "an identity file this account may not read", props: identityInputs(nil), aws: map[string]any{"identity_object": "denied"},
+			want: []string{"IdentityFileS3Uri s3://my-bucket/aerolvm/identity.yaml is missing, or this account may not read it"}},
+		{name: "an identity file refused at first: try again", props: identityInputs(nil), aws: map[string]any{"identity_denied": 2}},
+		{name: "an identity file over 1 MiB", props: identityInputs(nil), aws: map[string]any{"identity_object": 1<<20 + 1},
+			want: []string{"is 1048577 bytes; sandboxd reads no identity file over 1048576"}},
+		{name: "an identity file that cannot be looked at: go on", props: identityInputs(nil), aws: map[string]any{"identity_object": "error"}},
+		{name: "an update that keeps an identity file that is gone", request: "Update",
+			props: identityInputs(map[string]string{"MaxWorkers": "9"}), old: identityInputs(nil),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "identity_object": "missing"},
+			want: []string{"does not exist"}},
+		{name: "an update that adds an identity file", request: "Update",
+			props: identityInputs(nil), old: identityInputs(map[string]string{"IdentityFileS3Uri": ""}),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "an update that adds an identity file on an old release", request: "Update",
+			props: identityInputs(map[string]string{"AerolvmVersion": "0.8.2"}), old: managedInputs(map[string]string{"IdentityFileS3Uri": ""}),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"AerolVM 0.8.2 cannot take an identity file"}},
 		// The edge (check_edge): Domain and AcmeDnsHost come whole from the
 		// enrollment, in managed mode only, and stay as they were made.
 		{name: "the edge in managed mode", props: edgeInputs(nil)},
@@ -671,6 +702,18 @@ func managedInputs(changes map[string]string) map[string]string {
 	return out
 }
 
+// identityInputs is managedInputs with an identity file, on a release
+// whose CLI takes one, with changes.
+func identityInputs(changes map[string]string) map[string]string {
+	out := managedInputs(map[string]string{
+		"IdentityFileS3Uri": "s3://my-bucket/aerolvm/identity.yaml", "AerolvmVersion": "0.8.4",
+	})
+	for k, v := range changes {
+		out[k] = v
+	}
+	return out
+}
+
 // edgeInputs is managedInputs with the edge Aerol gives, with
 // changes.
 func edgeInputs(changes map[string]string) map[string]string {
@@ -737,6 +780,9 @@ func runInputCheck(t *testing.T, stack *yaml.Node, mode string, cases []inputCas
 			"0.7.7":  map[string]string{"values": "worker: {}\n", "crds": ""},
 			// The first release whose CLI installs a managed cell.
 			"0.8.2": map[string]string{"values": "worker:\n  firecracker:\n    warmPool:\n      size: 0\n  nitroMode: false\n" +
+				"cluster:\n  orchestrator:\n    remote:\n      enrollmentTokenSecret: \"\"\n", "crds": "allocatableMemoryMiB:\n"},
+			// A release whose CLI takes an identity file (after 0.8.3).
+			"0.8.4": map[string]string{"values": "worker:\n  firecracker:\n    warmPool:\n      size: 0\n  nitroMode: false\n" +
 				"cluster:\n  orchestrator:\n    remote:\n      enrollmentTokenSecret: \"\"\n", "crds": "allocatableMemoryMiB:\n"},
 		}
 		// The template's default is the release being cut, and that
@@ -966,6 +1012,26 @@ class S3Control:
 
 
 class S3:
+    # The identity file's object: STATE["identity_object"] is its size
+    # (100 bytes unless set), "missing" (404, as for a bucket that does not
+    # exist) or "denied" (403, as S3 answers a missing key without
+    # s3:ListBucket). STATE["identity_denied"] refuses that many first
+    # looks, as a new role's policy does until it holds. Each look is in
+    # STATE["heads"].
+    def head_object(self, Bucket, Key):
+        STATE.setdefault("heads", []).append(Bucket + "/" + Key)
+        obj = STATE.get("identity_object", 100)
+        if STATE.get("identity_denied", 0) > 0:
+            STATE["identity_denied"] -= 1
+            obj = "denied"
+        if obj == "missing":
+            raise err("404", "Not Found", "HeadObject")
+        if obj == "denied":
+            raise err("403", "Forbidden", "HeadObject")
+        if obj == "error":
+            raise err("500", "Internal Server Error", "HeadObject")
+        return {"ContentLength": obj}
+
     # A bucket in STATE["objects"]; each put is in STATE["puts"]. A
     # conditional put (IfNoneMatch "*") of a key that is there is refused
     # with 412, as S3 does.
@@ -1137,7 +1203,7 @@ func TestEKSStackInputCheckMayCallWhatItCalls(t *testing.T) {
 	// operation in CamelCase, but for the one S3 Control call that IAM
 	// names otherwise.
 	prefix := map[string]string{"service-quotas": "servicequotas", "s3control": "s3"}
-	renamed := map[string]string{"s3control.get_public_access_block": "s3:GetAccountPublicAccessBlock"}
+	renamed := map[string]string{"s3control.get_public_access_block": "s3:GetAccountPublicAccessBlock", "s3.head_object": "s3:GetObject"}
 	action := func(svc, op string) string {
 		if a, ok := renamed[svc+"."+op]; ok {
 			return a
@@ -1168,27 +1234,46 @@ func TestEKSStackInputCheckMayCallWhatItCalls(t *testing.T) {
 		"cloudformation:DescribeStackResource", "cloudformation:DescribeStacks",
 		"ec2:DescribeAvailabilityZones", "ec2:DescribeInstanceTypeOfferings", "ec2:DescribeSubnets", "ec2:DescribeVpcBlockPublicAccessOptions",
 		"eks:DescribeCluster", "iam:GetRole", "iam:GetUser",
-		"s3:GetAccountPublicAccessBlock", "servicequotas:GetServiceQuota",
+		"s3:GetAccountPublicAccessBlock", "s3:GetObject", "servicequotas:GetServiceQuota",
 	}
 	if !slices.Equal(calls, want) {
 		t.Fatalf("the input check calls %v, want %v", calls, want)
 	}
 
+	// Its own policy, and the identity file's (HasIdentityFile) for the one
+	// call on that object.
 	pols := node(stack, "Resources", "InputCheckRole", "Properties", "Policies")
-	if pols == nil || len(pols.Content) != 1 {
-		t.Fatalf("InputCheckRole has policies %s, want aerolvm-input-check alone", shown(pols))
+	if pols == nil || len(pols.Content) != 2 {
+		t.Fatalf("InputCheckRole has policies %s, want aerolvm-input-check and the identity file's", shown(pols))
 	}
-	doc := subJSON(t, node(pols.Content[0], "PolicyDocument"))
+	ident := pols.Content[1]
+	if ident.Tag != "!If" || len(ident.Content) != 3 || ident.Content[0].Value != "HasIdentityFile" || ident.Content[2].Value != "AWS::NoValue" {
+		t.Fatalf("InputCheckRole's second policy must be !If [HasIdentityFile, ..., !Ref AWS::NoValue]: %s", shown(ident))
+	}
 	var granted []string
-	for _, s := range asList(doc["Statement"]) {
-		st := s.(map[string]any)
-		if st["Effect"] != "Allow" || st["NotAction"] != nil {
-			t.Errorf("InputCheckRole's statement %v is not a plain Allow", st["Sid"])
+	for _, p := range []*yaml.Node{pols.Content[0], ident.Content[1]} {
+		doc := subJSON(t, node(p, "PolicyDocument"))
+		for _, s := range asList(doc["Statement"]) {
+			st := s.(map[string]any)
+			if st["Effect"] != "Allow" || st["NotAction"] != nil {
+				t.Errorf("InputCheckRole's statement %v is not a plain Allow", st["Sid"])
+			}
+			granted = append(granted, strs(st["Action"])...)
 		}
-		granted = append(granted, strs(st["Action"])...)
 	}
 	slices.Sort(granted)
 	if !slices.Equal(granted, want) {
 		t.Errorf("InputCheckRole may call %v; want exactly what its code calls, %v", granted, want)
+	}
+	// And the identity file's grant is that one object alone, as the
+	// installer's is.
+	got := subJSON(t, node(ident.Content[1], "PolicyDocument"))
+	wantDoc := map[string]any{"Version": "2012-10-17", "Statement": []any{map[string]any{
+		"Sid": "SeeTheIdentityFile", "Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:${AWS::Partition}:s3:::${Object}"}}}
+	if !reflect.DeepEqual(got, wantDoc) {
+		t.Errorf("InputCheckRole's identity file policy is %v, want %v", got, wantDoc)
+	}
+	if obj := shown(node(ident.Content[1], "PolicyDocument").Content[1]); obj != `Object: !Select [1, !Split ["s3://", !Ref IdentityFileS3Uri]]` {
+		t.Errorf("InputCheckRole's identity file policy names %s", obj)
 	}
 }

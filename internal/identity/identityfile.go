@@ -27,6 +27,12 @@ import (
 // they are reviewable and shipped like the egress operator file (Terraform,
 // Ansible, GitOps). The schema is strict: an unknown key fails the load,
 // because a typo in a security file must never silently mean "not set".
+//
+// `aerolvm k8s install` checks a file with a copy of these rules
+// (cmd/aerolvm/k8s_identity_parse.go), since the CLI does not import this
+// package. A change to the file types, Parse, parseIssuer, parseBinding,
+// parseMCP or their helpers and limits fails its
+// TestK8sIdentityRulesArePinned until the copy is updated to match.
 
 // FileVersion is the only identity-file format this build reads.
 const FileVersion = 1

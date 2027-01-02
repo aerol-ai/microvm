@@ -585,6 +585,74 @@ linkerd.io/inject: disabled
 {{- if $sa.create }}
 eks.amazonaws.com/skip-containers: {{ get (dict "server" "setup" "gateway" "edge,setup" "worker" "runtime,edge,egress,preflight,setup") .role | quote }}
 {{- end }}
+{{- /* The worker.extraEnv keys this control role's agent takes
+(aerolvm.controlPassesExtraEnv). The operator compares only these, not
+every SB_CLUSTER_* name: the chart's own fixed SB_CLUSTER_* settings are
+not a value anyone set (#2803). Each pod keeps the list it was made with,
+so a key taken out is seen too. */}}
+{{- if ne .role "worker" }}
+{{- $keys := list }}
+{{- range $k, $v := (.root.Values.worker.extraEnv | default dict) }}
+{{- if include "aerolvm.controlPassesExtraEnv" (dict "k" $k "gateway" (eq $.role "gateway")) }}
+{{- $keys = append $keys $k }}
+{{- end }}
+{{- end }}
+{{- with $keys }}
+aerolvm.io/extra-env-keys: {{ join "," . | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{- /* Whether a server's or gateway's agent takes the worker.extraEnv key
+.k (.gateway: the role is gateway). One place, so the env and the
+aerolvm.io/extra-env-keys annotation always agree. */ -}}
+{{- define "aerolvm.controlPassesExtraEnv" -}}
+{{- $k := .k }}
+{{- if or (hasPrefix "SB_CLUSTER_" $k) (eq $k "SB_DEAD_OWNER_GRACE") (eq $k "SB_LOG_LEVEL") (eq $k "SB_NODE_SELF_CALLS") (hasPrefix "SB_CONFIDENTIAL_" $k) (and (not .gateway) (hasPrefix "SB_PLATFORM_VOLUMES_" $k)) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- /* One role's pod template, as the pod-templates ConfigMap stores it
+(trimmed: the ConfigMap's block adds one newline). The operator stamps
+each node's pod from it. */ -}}
+{{- define "aerolvm.podTemplate" -}}
+{{- $root := .root -}}
+metadata:
+  labels:
+    app.kubernetes.io/instance: {{ $root.Release.Name }}
+  {{- with include "aerolvm.nodePodAnnotations" (dict "root" $root "role" .role) | trim }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if ne .role "worker" }}
+  {{- include "aerolvm.controlPodSpec" (dict "root" $root "role" .role) | nindent 2 }}
+  {{- else if eq (include "aerolvm.installMode" $root) "pod" }}
+  {{- /* Pod mode: sandboxd and its egress gateway, each sandbox a pod of
+  its own (_podmode.tpl). The operator stamps one per worker. */}}
+  {{- include "aerolvm.podWorkerPodSpec" (dict "root" $root "cluster" true) | nindent 2 }}
+  {{- else }}
+  {{- include "aerolvm.workerPodSpec" (dict "root" $root "cluster" true) | nindent 2 }}
+  {{- end }}
+{{- end -}}
+
+{{- /* spec.podTemplatesDigest (#2803): sha256 of "server:<h>\ngateway:<h>\n
+worker:<h>\n", each <h> the sha256 of that role's string as the ConfigMap
+stores it. The string is taken after a YAML parse of the same |- block the
+ConfigMap writes (fromYaml), not from the text before it, so the two
+cannot drift apart: a digest that differed from the stored string would
+hold every roll (TestRenderedPodTemplatesDigest). The operator computes
+the same from the ConfigMap it reads (podTemplatesDigest in
+operator/internal/controller). */ -}}
+{{- define "aerolvm.podTemplatesDigest" -}}
+{{- $out := "" -}}
+{{- range $role := list "server" "gateway" "worker" -}}
+{{- $block := printf "v: |-%s\n" (include "aerolvm.podTemplate" (dict "root" $ "role" $role) | nindent 2) -}}
+{{- $stored := get (fromYaml $block) "v" -}}
+{{- $out = printf "%s%s:%s\n" $out $role ($stored | sha256sum) -}}
+{{- end -}}
+{{- $out | sha256sum -}}
 {{- end -}}
 
 {{- /* The Firecracker warm VM pool (worker.firecracker.warmPool.depth): the
@@ -999,3 +1067,22 @@ aerolvm.joinProxyHeader is cluster.join.proxyHeader, checked: required
 {{- end }}
 {{- $v }}
 {{- end }}
+
+{{- /* aerolvm.checkDuration fails the render when .value is set and is not
+a Go duration (hours, minutes or seconds, largest unit first, each once,
+up to 6 digits: never past Go's limit, about 2,562,047h; no d), the
+AerolCluster CRD's own pattern (#2825). .name is the value's name, for the message. */ -}}
+{{- define "aerolvm.checkDuration" -}}
+{{- if not (kindIs "invalid" .value) }}
+{{- /* A bare YAML number (drainWindow: 0, or --set ...=0) renders as a
+number, which the CRD's type: string refuses with a type error; say how
+to write it instead. */}}
+{{- if not (kindIs "string" .value) }}
+{{- fail (printf "%s is %v, not a string: a Go duration is a string, so quote it, such as \"0\", \"15m\" or \"720h\"" .name .value) }}
+{{- end }}
+{{- $v := toString .value }}
+{{- if or (lt (len $v) 1) (gt (len $v) 64) (not (regexMatch "^(0|([0-9]{1,6}(\\.[0-9]{1,9})?h)?([0-9]{1,6}(\\.[0-9]{1,9})?m)?([0-9]{1,6}(\\.[0-9]{1,9})?s)?([0-9]{1,6}(\\.[0-9]{1,9})?ms)?([0-9]{1,6}(\\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\\.[0-9]{1,9})?ns)?)$" $v)) }}
+{{- fail (printf "%s is a Go duration in hours, minutes or seconds, largest unit first, each unit once, up to 6 digits, such as 720h, 1h30m or 15m, got %q (no d: write 72h for 3 days)" .name $v) }}
+{{- end }}
+{{- end }}
+{{- end -}}

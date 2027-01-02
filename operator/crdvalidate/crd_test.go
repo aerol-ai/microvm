@@ -170,3 +170,119 @@ func TestRecipientKeyIsBounded(t *testing.T) {
 		}
 	}
 }
+
+// The AerolCluster's durations take Go durations only (#2825), in both CRD
+// copies: 3d and 72 (no unit) are refused, as the API server's pattern
+// check (Go's regexp) refuses them, and the usual forms pass.
+func TestDurationFieldsTakeGoDurationsOnly(t *testing.T) {
+	paths := [][]string{
+		{"spec", "workerPools", "[]", "maxMachineAge"},
+		{"spec", "workerPools", "[]", "decommission", "drainWindow"},
+		{"spec", "workerPools", "[]", "decommission", "deadline"},
+		// The gateway roll's two (#2803): the same pattern, length and
+		// CEL rule as the pools'.
+		{"spec", "chartSettingsRoll", "gatewayReplaceEvery"},
+		{"spec", "chartSettingsRoll", "gatewaySettle"},
+	}
+	for _, file := range []string{"../config/crd/aerolvm.io_aerolclusters.yaml", "../../charts/aerolvm/crds/aerolvm.io_aerolclusters.yaml"} {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var crd apiextensionsv1.CustomResourceDefinition
+		if err := yaml.Unmarshal(raw, &crd); err != nil || len(crd.Spec.Versions) != 1 || crd.Spec.Versions[0].Schema == nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		for _, path := range paths {
+			s := crd.Spec.Versions[0].Schema.OpenAPIV3Schema
+			for _, step := range path {
+				if s == nil {
+					break
+				}
+				if step == "[]" {
+					if s.Items == nil {
+						s = nil
+						break
+					}
+					s = s.Items.Schema
+					continue
+				}
+				next, ok := s.Properties[step]
+				if !ok {
+					s = nil
+					break
+				}
+				s = &next
+			}
+			if s == nil || s.Pattern == "" || s.MaxLength == nil || *s.MaxLength != 64 || s.MinLength == nil || *s.MinLength != 1 || len(s.XValidations) != 1 {
+				t.Fatalf("%s: %v has no pattern, maxLength 64, minLength 1 and one CEL rule", file, path)
+			}
+			re := regexp.MustCompile(s.Pattern)
+			takes := func(v string) bool {
+				return re.MatchString(v) && int64(len(v)) >= *s.MinLength && int64(len(v)) <= *s.MaxLength
+			}
+			for _, v := range []string{"720h", "15m", "90s", "1h30m", "1.5h", "500ms", "0"} {
+				if !takes(v) {
+					t.Errorf("%s %v: %q refused", file, path, v)
+				}
+			}
+			// 100000000000h and 2562048h overflow Go's duration, and so does
+			// the sum of three parts each in bounds.
+			for _, v := range []string{"3d", "72", "", "00", "1w", "-5m", "15 m", "h", "100000000000h", "2562048h", "999999h999999h999999h"} {
+				if takes(v) {
+					t.Errorf("%s %v: %q passed", file, path, v)
+				}
+			}
+		}
+	}
+}
+
+// Every int32 property in the generated CRDs is bounded inside int32 (or
+// an enum): an API server that does not check format: int32 (1.30 to
+// about 1.34) would store a larger number, and the operator's typed
+// decode would then fail its read of every AerolCluster or AerolNode in
+// its scope (#2833).
+func TestInt32PropertiesAreBounded(t *testing.T) {
+	for _, file := range []string{
+		"../config/crd/aerolvm.io_aerolclusters.yaml", "../config/crd/aerolvm.io_aerolnodes.yaml",
+		"../../charts/aerolvm/crds/aerolvm.io_aerolclusters.yaml", "../../charts/aerolvm/crds/aerolvm.io_aerolnodes.yaml",
+	} {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var crd apiextensionsv1.CustomResourceDefinition
+		if err := yaml.Unmarshal(raw, &crd); err != nil || len(crd.Spec.Versions) != 1 || crd.Spec.Versions[0].Schema == nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		found := 0
+		var walk func(path string, s *apiextensionsv1.JSONSchemaProps)
+		walk = func(path string, s *apiextensionsv1.JSONSchemaProps) {
+			if s == nil {
+				return
+			}
+			if s.Type == "integer" && s.Format == "int32" {
+				found++
+				if len(s.Enum) == 0 && (s.Maximum == nil || *s.Maximum > 2147483647 || s.Minimum == nil || *s.Minimum < -2147483648) {
+					t.Errorf("%s: %s is an int32 with no bounds inside int32", file, path)
+				}
+			}
+			for name, p := range s.Properties {
+				walk(path+"."+name, &p)
+			}
+			if s.Items != nil {
+				walk(path+"[]", s.Items.Schema)
+			}
+			if s.AdditionalProperties != nil {
+				walk(path+"{}", s.AdditionalProperties.Schema)
+			}
+			for i := range s.AnyOf {
+				walk(path, &s.AnyOf[i])
+			}
+		}
+		walk("", crd.Spec.Versions[0].Schema.OpenAPIV3Schema)
+		if found == 0 {
+			t.Fatalf("%s: no int32 property: the walk is wrong", file)
+		}
+	}
+}

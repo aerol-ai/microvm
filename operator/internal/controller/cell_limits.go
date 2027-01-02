@@ -321,7 +321,9 @@ func limitsWords(s string) string {
 	if s == "" {
 		return "no cell limits"
 	}
-	return s
+	// The chart's part (#2803) in words; a digest, never a value.
+	s = strings.ReplaceAll(s, "chart=differs", "other chart settings")
+	return strings.ReplaceAll(s, "chart=hmac:", "the chart's settings ")
 }
 
 // liveServers is the cell's server AerolNodes that have not ended, by name.
@@ -370,18 +372,23 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	// settings the servers are to run now, which serverSettingsEnv reads
 	// (join_proxy_status.go).
 	join := r.syncJoinProxy(ctx, c, servers, members, membersRead)
-	if !controlOnly(c) {
-		// Only a control-only cell's servers carry cell limits.
-		return nil
+	co := controlOnly(c)
+	// The chart's settings that reach running servers (#2803,
+	// chart_settings.go): compared on every cell with servers, and always
+	// reported. The roll takes them only when the cell asks for it.
+	sc := r.readRoleChart(ctx, c, TemplateServer)
+	type seen struct {
+		node  v1.AerolNode
+		pod   *corev1.Pod
+		chart []string
 	}
-	want := joinWant(wantCellLimits(c), accountWant(c, r.TrialsOnly))
-	type drift struct {
-		node       v1.AerolNode
-		pod        *corev1.Pod
-		have, want string
-	}
-	var drifted []drift
-	missing := ""
+	var (
+		pods       []seen
+		chartDrift []serverDrift
+		compared   int
+		unknown    string
+		missing    string
+	)
 	for _, n := range servers {
 		var pod corev1.Pod
 		err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: n.Name}, &pod)
@@ -396,19 +403,78 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		if err != nil {
 			return err
 		}
-		podWant, have := podWantAndHave(c, &n, &pod)
-		aw, ah := accountWantAndHave(c, r.TrialsOnly, &pod)
-		podWant, have = joinWant(podWant, aw), joinWant(have, ah)
+		s := seen{node: n, pod: &pod}
+		// A server held for maintenance runs no sandboxd: it is not
+		// compared, and its pod is made again when it comes back.
+		if pod.Labels[v1.AnnotationMaintenance] != "true" {
+			switch d, why := sc.drift(c, &n, &pod, r.TrialsOnly); {
+			case why != "":
+				if unknown == "" {
+					unknown = n.Name + ": " + why
+				}
+			case len(d.settings) > 0:
+				compared++
+				s.chart = d.settings
+				chartDrift = append(chartDrift, serverDrift{node: n.Name, settings: d.settings, notes: d.notes})
+			default:
+				compared++
+			}
+		}
+		pods = append(pods, s)
+	}
+	r.reportServerChart(c, sc, len(servers), compared, chartDrift, unknown)
+	if !co && !sc.roll {
+		// Only a control-only cell's servers carry cell limits, and this
+		// cell only reports the chart's settings: nothing to roll. A cell
+		// set back from roll keeps no condition or record of it.
+		meta.RemoveStatusCondition(&c.Status.Conditions, CondCellLimitsInSync)
+		c.Status.CellLimitsRoll = nil
+		return nil
+	}
+	want := ""
+	if co {
+		want = joinWant(wantCellLimits(c), accountWant(c, r.TrialsOnly))
+	}
+	if sc.roll {
+		// The chart's part is in the want, and so in the roll's record
+		// and CellLimitsInSync, only in roll mode: a cell that reports
+		// keeps the want, the record and the condition it had.
+		want = joinWant(want, sc.want)
+	}
+	type drift struct {
+		node       v1.AerolNode
+		pod        *corev1.Pod
+		have, want string
+		chart      []string
+	}
+	var drifted []drift
+	for _, s := range pods {
+		podWant, have := "", ""
+		if co {
+			// The spec's part: a control-only cell's alone. On any other
+			// cell the template sets the join settings, which the spec
+			// part would read as drift from its empty want.
+			podWant, have = podWantAndHave(c, &s.node, s.pod)
+			aw, ah := accountWantAndHave(c, r.TrialsOnly, s.pod)
+			podWant, have = joinWant(podWant, aw), joinWant(have, ah)
+		}
+		if sc.roll && sc.want != "" {
+			chartHave := sc.want
+			if len(s.chart) > 0 {
+				chartHave = "chart=differs"
+			}
+			podWant, have = joinWant(podWant, sc.want), joinWant(have, chartHave)
+		}
 		if have == podWant {
 			continue
 		}
-		if pod.DeletionTimestamp != nil {
+		if s.pod.DeletionTimestamp != nil {
 			// Going already (this roll's end, or any other): the pod made
 			// after it gets the spec's limits.
-			r.setCondition(c, CondCellLimitsInSync, metav1.ConditionFalse, "Rolling", fmt.Sprintf("waiting for %s's pod to end, so it is made again with %s", n.Name, limitsWords(want)))
+			r.setCondition(c, CondCellLimitsInSync, metav1.ConditionFalse, "Rolling", fmt.Sprintf("waiting for %s's pod to end, so it is made again with %s", s.node.Name, limitsWords(want)))
 			return nil
 		}
-		drifted = append(drifted, drift{node: n, pod: &pod, have: have, want: podWant})
+		drifted = append(drifted, drift{node: s.node, pod: s.pod, have: have, want: podWant, chart: s.chart})
 	}
 	if missing != "" {
 		// Nothing is in sync while a server has no pod, and the record
@@ -426,6 +492,12 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	}
 	if len(drifted) == 0 {
 		c.Status.CellLimitsRoll = nil
+		if sc.roll && sc.held != "" {
+			// What the servers run was compared with a ConfigMap that is
+			// not the spec's: not in sync with the spec yet.
+			r.setCondition(c, CondCellLimitsInSync, metav1.ConditionFalse, "Waiting", sc.held)
+			return nil
+		}
 		if join.why != "" {
 			// Every server runs the join target, which is a step on the
 			// way to the spec's: not in sync with the spec yet.
@@ -464,6 +536,11 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	}
 	ro := c.Status.Rollout
 	switch {
+	case sc.held != "":
+		// Every roll, the spec's part too: a server made again now would
+		// get the ConfigMap's template, which is not the one the spec
+		// names (#2803).
+		return waiting(sc.held)
 	case join.hold != "":
 		return waiting(join.hold)
 	case !rolloutRead:
@@ -487,11 +564,23 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		for _, m := range members {
 			byID[m.NodeID] = m
 		}
-		// The leader last: a follower first, if one differs.
+		// A server that does not serve first: its pod cannot start or
+		// cannot catch up, so ending it costs no quorum, and a roll that
+		// picked a serving one instead would wait for it for ever (the
+		// others must all serve). Then a follower; the leader last.
+		picked := false
 		for _, d := range drifted {
-			if !byID[d.node.Name].Leader {
-				target = d
+			if d.node.Status.State != v1.StateServing && !byID[d.node.Name].Leader {
+				target, picked = d, true
 				break
+			}
+		}
+		for _, d := range drifted {
+			if picked {
+				break
+			}
+			if !byID[d.node.Name].Leader {
+				target, picked = d, true
 			}
 		}
 		for _, n := range servers {
@@ -527,9 +616,17 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		return err
 	}
 	differ := ""
-	names := changedSettings(target.pod, c)
-	if _, ah := accountWantAndHave(c, r.TrialsOnly, target.pod); ah == accountDefault {
-		names = append(names, "the servers' account ("+ServerServiceAccount(c.Name)+")")
+	var names []string
+	if co {
+		names = changedSettings(target.pod, c)
+		if _, ah := accountWantAndHave(c, r.TrialsOnly, target.pod); ah == accountDefault {
+			names = append(names, "the servers' account ("+ServerServiceAccount(c.Name)+")")
+		}
+	}
+	if sc.roll {
+		for _, s := range target.chart {
+			names = append(names, "the chart's "+s)
+		}
 	}
 	if len(names) > 0 {
 		differ = " (settings that differ: " + strings.Join(names, ", ") + ")"

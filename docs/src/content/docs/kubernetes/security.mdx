@@ -509,9 +509,10 @@ It exits 1 if any rule fails:
 - with the edge on, your domain and its wildcard point at the edge's load balancer, and the edge certificate covers both with 14 days or more left (see [DNS and certificates](/kubernetes/dns-and-certificates/));
 - a runc and a gVisor sandbox cannot reach the worker, another pod, or the Kubernetes API.
 
-Two rows can warn, with `WARN`. A warning does not fail the run.
+Three rows can warn, with `WARN`. A warning does not fail the run.
 
 - The edge certificate's chain must lead to a root that the machine running verify trusts. A warning is expected with a private CA that your clients trust.
+- On a remote cell, a gateway with API tokens on and no identity file warns. If no gateway has the file, nobody can sign in to the cell: with no identity provider to sign in with, no gateway will make its first API token. See [Sign in and make a sandbox](/kubernetes/managed-cell/#step-3-sign-in-and-make-a-sandbox). A gateway reads the file only when its pod is made, so a gateway made before you added the file warns too, even after the install ran again with it. Delete those gateway pods one at a time, and wait until each replacement's AerolNode says `Serving` before the next. The workers need no change. A gateway that takes the file's path from a Secret or a ConfigMap is a `SKIP`, since verify cannot read it.
 - The operator's rights warn when your kubectl context cannot read the RBAC objects.
 
 The network test runs a command inside each test sandbox. It skips a runtime, with `SKIP` and a warning, in two cases:
@@ -521,7 +522,7 @@ The network test runs a command inside each test sandbox. It skips a runtime, wi
 
 A skip does not fail the run, and the other runtimes are still tested. So on a confidential pool, keep `gvisor` in `--probe-runtimes`. If no runtime could be tested at all, the run fails.
 
-The test sandboxes need an AerolVM login. A remote cell gets its API tokens from Aerol's orchestrator, so its installer has none yet. For that case, `--no-probes` leaves the test sandboxes out. Every other rule runs as usual. Each line that needs a test sandbox is then a `SKIP` that says `--no-probes`, so the run does not claim the walls were tested. Run verify again without it once you can log in.
+The test sandboxes need an AerolVM login. On a remote cell, your gateways make the API tokens, for someone who signed in at a gateway with your identity provider. Right after the install, nobody has signed in yet, so the installer has no token. For that case, `--no-probes` leaves the test sandboxes out. Every other rule runs as usual. Each line that needs a test sandbox is then a `SKIP` that says `--no-probes`, so the run does not claim the walls were tested. Run verify again without it once you have a token from a gateway: see [Sign in and make a sandbox](/kubernetes/managed-cell/#step-3-sign-in-and-make-a-sandbox).
 
 If you run a plain Nitro pool beside a confidential one, for example while you roll out a change, the `firecracker-nitro` test sandbox always lands on the plain pool, so only the plain pool's walls are tested.
 

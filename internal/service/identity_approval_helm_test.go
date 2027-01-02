@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -442,5 +443,69 @@ func TestHelmPathWaitsForTheCell(t *testing.T) {
 	}
 	if gw.svc.gatewaySigning.approved.Load().files.HeldVersion() != 1 {
 		t.Fatal("the gateway does not hold version 1")
+	}
+}
+
+// #2819: a cell installed with no identity file, given one later in its
+// Helm values. A gateway reads the Helm file only when it was made with
+// one: the chart gives SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP, and
+// pkg/daemon wires the reader (UseIdentityConfigMap), only to a pod made
+// with identity.file on, and the operator does not make a running pod
+// again for a values change. So the running gateways never sign the new
+// file, and nobody can sign in, until a gateway is made again. The first
+// gateway made again signs it as version 1, as on a fresh cell; the old
+// gateway and the worker, which have no file of their own, then take that
+// version without being made again.
+func TestHelmFileAddedAfterAnInstallWithNone(t *testing.T) {
+	ctx := context.Background()
+	rc := newRemoteCell(t)
+	// The install with no file: a gateway and a worker with no file of
+	// their own, and no Helm reader.
+	g := rc.gateway("gw-1")
+	g.AttachCluster(&cellIDView{cellView: &cellView{Noop: cluster.NewNoop("gw-1", "http://gw-1", ""), st: rc.st}, cells: []string{approvedTestCell}})
+	g.gatewaySigningPass(ctx)
+	old := rc.approvedNode(g, "")
+	rc.worker.gatewaySigning = gatewaySigningState{}
+	rc.worker.AttachCluster(&workerView{cellIDView: &cellIDView{cellView: &cellView{Noop: cluster.NewNoop("wkr-1", "http://wkr-1", ""), st: rc.st}, cells: []string{approvedTestCell}}, t: t})
+	wk := rc.approvedNode(rc.worker, "")
+	rc.st.setGateways(old.svc)
+	passes := func() {
+		for range 3 {
+			old.svc.gatewaySigningPass(ctx)
+			wk.pass(ctx)
+		}
+	}
+	passes()
+	if cur := rc.st.current(); cur != nil {
+		t.Fatalf("the cell holds version %d with no identity file installed", cur.Version)
+	}
+	if inForce(old) != "" || inForce(wk) != "" {
+		t.Fatal("a file is in force with no identity file installed")
+	}
+
+	// The Helm values now hold a file (the install run again with one),
+	// but the running gateway has no reader: nothing is signed.
+	helm := &helmFile{raw: []byte(helmIdentityFile)}
+	passes()
+	if cur := rc.st.current(); cur != nil || inForce(old) != "" || inForce(wk) != "" {
+		t.Fatal("the running gateway took the new Helm file without being made again")
+	}
+
+	// A gateway made again, with the file: its first pass signs it as
+	// version 1.
+	re := rc.approver("gw-2", helm)
+	rc.st.setGateways(old.svc, re.svc)
+	re.signingPass()
+	cur := rc.st.current()
+	if cur == nil || cur.Version != 1 || string(cur.Content) != helmIdentityFile {
+		t.Fatalf("after a gateway was made again the cell holds %+v, want the Helm file as version 1", cur)
+	}
+	if helm.reads == 0 {
+		t.Fatal("the gateway made again never read the Helm file")
+	}
+	// The old gateway and the worker take it, made again or not.
+	passes()
+	if inForce(re.approvedNode) != "Helm" || inForce(old) != "Helm" || inForce(wk) != "Helm" {
+		t.Fatalf("in force: made again %q, old gateway %q, worker %q; want Helm on each", inForce(re.approvedNode), inForce(old), inForce(wk))
 	}
 }

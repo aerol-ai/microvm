@@ -135,17 +135,24 @@ case " $* " in
   *" pull "*) printf 'approver-policy stub chart\n' >"$dir/$(basename "$2")-$ver.tgz" ;;
 esac`,
 	// k8s install and k8s uninstall are the real CLI ($AEROLVM_REAL), which
-	// a managed stack runs; the rest stand in for the CLI as before.
+	// a managed stack runs; the rest stand in for the CLI as before. With
+	// $STUB_CLI_NO_IDENTITY_FILE, k8s --help is a release's from before
+	// k8s install --identity-file.
 	"aerolvm": `log "aerolvm $*"
+if [ "${1:-} ${2:-}" = "k8s --help" ] && [ -n "${STUB_CLI_NO_IDENTITY_FILE:-}" ]; then
+  "$AEROLVM_REAL" "$@" 2>&1 | grep -v -e --identity-file; exit 0
+fi
 case "${1:-} ${2:-}" in "k8s install" | "k8s uninstall" | "k8s --help") exec "$AEROLVM_REAL" "$@" ;; esac
 case "$1" in
   create) [ -n "${STUB_FAIL_RUNTIME:-}" ] && [[ " $* " == *" --runtime $STUB_FAIL_RUNTIME "* ]] && exit 1; echo sb-1 ;;
   exec) while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; "$@" ;;
   # A CLI with verify --no-probes when $STUB_NO_PROBES is set; that verify
-  # fails when $STUB_VERIFY_FAIL is.
+  # fails when $STUB_VERIFY_FAIL is, and warns $STUB_VERIFY_WARN, one
+  # warning per |-separated part.
   k8s) case " $* " in
     *" --help "*) [ -z "${STUB_NO_PROBES:-}" ] || echo "  [--no-probes]" ;;
-    *" --no-probes "*) [ -z "${STUB_VERIFY_FAIL:-}" ] || exit 1 ;;
+    *" --no-probes "*) [ -z "${STUB_VERIFY_WARN:-}" ] || printf '%s\n' "$STUB_VERIFY_WARN" | tr '|' '\n' | sed 's/^/aerolvm: warning: /' >&2
+      [ -z "${STUB_VERIFY_FAIL:-}" ] || exit 1 ;;
   esac ;;
 esac`,
 	// The enrollment token's secret answers $STUB_TOKEN, as the CLI's
@@ -156,9 +163,16 @@ esac`,
 	// after it is gone. A load balancer read alone is gone unless it is in
 	// $STUB_EDGE_LBS_STAY; with $STUB_EDGE_READ_DENIED no read is allowed.
 	// With $STUB_ISSUER_DELETE_REFUSED the issuer bucket's documents stay.
+	// The identity file's object (IdentityFileS3Uri) is $STUB_IDENTITY_FILE,
+	// copied to the last argument; with $STUB_S3_MISSING there is none.
 	"aws": `log "aws $*"
 case " $* " in
   *" secretsmanager get-secret-value "*) printf '%s\n' "${STUB_TOKEN-}" ;;
+  *" s3 cp "*)
+    if [ -n "${STUB_S3_MISSING:-}" ]; then
+      echo "fatal error: An error occurred (403) when calling the HeadObject operation: Forbidden" >&2; exit 1
+    fi
+    printf '%s' "${STUB_IDENTITY_FILE-}" >"${@: -1}" ;;
   *" resourcegroupstaggingapi get-resources "*" elasticloadbalancing:loadbalancer "*) printf '%s\n' "${STUB_EDGE_LBS-}" ;;
   *" resourcegroupstaggingapi get-resources "*" elasticloadbalancing:targetgroup "*) printf '%s\n' "${STUB_EDGE_TGS-}" ;;
   *" elbv2 describe-load-balancers "*)

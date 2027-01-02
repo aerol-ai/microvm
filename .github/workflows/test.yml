@@ -224,8 +224,12 @@ jobs:
               # approval policies, the pins), the root it makes (#2799
               # changed it and skipped this job), the kubectl wrapper, the
               # cert-manager checks it takes from preflight and uninstall,
-              # the nodes it sizes the pool from and the node account it
-              # names. TestInstallerHarnessRunsForTheCLIItTests checks it.
+              # the nodes it sizes the pool from, the node account it
+              # names, and the identity file check (--identity-file: its
+              # plan and warnings, and the copy of sandboxd's parser, which
+              # the EKS stack's identity file cases run and
+              # managed_install_identity.golden pins).
+              # TestInstallerHarnessRunsForTheCLIItTests checks it.
               - 'cmd/aerolvm/k8s_install*.go'
               - 'cmd/aerolvm/k8s_root.go'
               - 'cmd/aerolvm/k8s.go'
@@ -233,6 +237,7 @@ jobs:
               - 'cmd/aerolvm/k8s_uninstall.go'
               - 'cmd/aerolvm/k8s_nodes.go'
               - 'cmd/aerolvm/k8s_edge.go'
+              - 'cmd/aerolvm/k8s_identity*.go'
               # Read by name: the CLI's dry-run golden (fckind_guard_test)
               # and the sealed probe's pins (m2_eks_conf_test,
               # release_agent_pin_test).
@@ -1649,6 +1654,28 @@ jobs:
             --set cluster.orchestrator.controlOnly.trial.maxSandboxes=50 \
             --set cluster.orchestrator.controlOnly.trial.maxWorkers=2 \
             --show-only templates/cluster.yaml > "$RUNNER_TEMP/chart-cluster-trial.yaml"
+          # A cell with its own servers, in roll mode, with worker.extraEnv
+          # keys each control role takes or not (#2803).
+          helm template t charts/aerolvm --namespace aerolvm-system \
+            --set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' \
+            --set 'cluster.workerPools[0].name=general' \
+            --set 'cluster.workerPools[0].machine.cpu=8' --set 'cluster.workerPools[0].machine.memoryGiB=32' \
+            --set 'cluster.workerPools[0].minWorkers=3' --set 'cluster.workerPools[0].maxWorkers=9' \
+            --set worker.extraEnv.SB_LOG_LEVEL=debug --set worker.extraEnv.SB_CLUSTER_X=1 \
+            --set worker.extraEnv.SB_PLATFORM_VOLUMES_A=b --set worker.extraEnv.SB_OTHER=1 \
+            --set cluster.chartSettingsRoll.servers=roll \
+            --show-only templates/cluster.yaml > "$RUNNER_TEMP/chart-cluster-local.yaml"
+          # The values the old server pods in operator/internal/controller/
+          # testdata/chart-settings were made with (TestOldServerPodsShowNoDrift).
+          helm template t charts/aerolvm --namespace aerolvm-system \
+            --set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' \
+            --set 'cluster.workerPools[0].name=general' \
+            --set 'cluster.workerPools[0].machine.cpu=8' --set 'cluster.workerPools[0].machine.memoryGiB=32' \
+            --set 'cluster.workerPools[0].minWorkers=3' --set 'cluster.workerPools[0].maxWorkers=9' \
+            --set edge.enabled=true --set edge.domain=aerolvm.test --set edge.certManager.issuerRef.name=ci \
+            --set privilegeMode=single --set identity.enabled=true --set worker.defaultRuntime=gvisor \
+            --set worker.extraEnv.SB_LOG_LEVEL=debug \
+            --show-only templates/cluster.yaml > "$RUNNER_TEMP/chart-cluster-fixture.yaml"
 
       # The CRDs, deep copies and RBAC are generated from the Go types and
       # markers; a stale copy fails here, not on a live cluster.
@@ -1676,6 +1703,8 @@ jobs:
           AEROLVM_CHART_CLUSTER_REMOTE_TOKEN: ${{ runner.temp }}/chart-cluster-remote-token.yaml
           AEROLVM_CHART_CLUSTER_CONTROLONLY: ${{ runner.temp }}/chart-cluster-controlonly.yaml
           AEROLVM_CHART_CLUSTER_TRIAL: ${{ runner.temp }}/chart-cluster-trial.yaml
+          AEROLVM_CHART_CLUSTER_LOCAL: ${{ runner.temp }}/chart-cluster-local.yaml
+          AEROLVM_CHART_CLUSTER_FIXTURE: ${{ runner.temp }}/chart-cluster-fixture.yaml
         run: |
           go vet ./...
           go test -race -count=1 -cover ./...

@@ -61,6 +61,14 @@ change:
 A ticket signed with the new key before step 2 ends is refused by any
 server that has not restarted yet.
 
+If `CellLimitsInSync` stays `False` with reason `Waiting`, read its
+message. One cause is a `helm upgrade` that is not fully applied, or a
+pod-templates ConfigMap edited by hand: the operator restarts no server
+while the ConfigMap it reads is not the one the chart's
+`spec.podTemplatesDigest` names, and the `ServerPodsCurrent` condition
+says `TemplatesNotCurrent`. Finish the `helm upgrade` (or apply the
+chart again) before the rotation goes on.
+
 For a lab, `go run ./cmd/aerolvm-fleet-ticket -genkey <file>` makes a key
 and prints its `SB_FLEET_TICKET_KEY` value, and the same tool signs a
 ticket for one call. A lab key is a file: never use one on a customer's

@@ -16,7 +16,11 @@ metadata:
   labels:
     {{- include "aerolvm.labels" $ | nindent 4 }}
 data:
-  {{ $file.key | default "identity.yaml" }}: |
-    {{- $file.content | nindent 4 }}
+  {{- /* One JSON-quoted scalar, so the ConfigMap holds the file byte for
+  byte: a block scalar adds or drops trailing newlines, turns CRLF into LF,
+  and cannot start with an indented line. The nodes' hash of the file
+  (aerolvm_identity_file_info, the gateways' signed version) is then the
+  sha256sum of the file the customer wrote. */}}
+  {{ $file.key | default "identity.yaml" }}: {{ $file.content | toJson }}
 {{- end }}
 {{- end }}

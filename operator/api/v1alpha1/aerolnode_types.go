@@ -74,8 +74,12 @@ type DecommissionStatus struct {
 	// Deadline is when what could not move is stopped.
 	Deadline metav1.Time `json:"deadline"`
 	// Moved counts the sandboxes moved to other workers.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	Moved int32 `json:"moved"`
 	// Remaining counts the sandboxes still placed on the node.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	Remaining int32 `json:"remaining"`
 	// NodeDeleted is set once the node left the AerolVM cluster.
 	// +optional
@@ -106,6 +110,8 @@ type AerolNodeStatus struct {
 	Version string `json:"version,omitempty"`
 	// Sandboxes is how many sandboxes run on it.
 	// +optional
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	Sandboxes int32 `json:"sandboxes,omitempty"`
 	// FreeCPU and FreeMemory are its room for new sandboxes.
 	// +optional

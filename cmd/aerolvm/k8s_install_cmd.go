@@ -301,7 +301,7 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	var configFile, tokenFile, vaultTokenFile, refusedToken, refusedVault string
 	var endpoints, zones, caChainFile, dpIssuer, rootIssuer, labelNodes, workerNodes string
 	var enrollBy, finishBy string
-	var workerMem, workerMinMem, vaultCAFile string
+	var workerMem, workerMinMem, vaultCAFile, identityFile string
 	fs.BoolVar(&managed, "managed", false, "")
 	fs.StringVar(&configFile, "config", "", "")
 	fs.StringVar(&o.kubeContext, "kube-context", "", "")
@@ -340,6 +340,7 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&vaultTokenFile, "vault-token-file", "", "")
 	fs.StringVar(&refusedVault, "vault-token", "", "")
 	fs.StringVar(&vaultCAFile, "vault-ca-file", "", "")
+	fs.StringVar(&identityFile, "identity-file", "", "")
 	fs.StringVar(&o.kmsKey, "kms-key-arn", "", "")
 	fs.StringVar(&o.awsRegion, "aws-region", "", "")
 	fs.StringVar(&o.kmsRole, "kms-role-arn", "", "")
@@ -536,6 +537,11 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	default:
 		return usage("--key-store must be vault, openbao or awskms")
 	}
+	if identityFile != "" {
+		if o.identityFile, o.identityCheck, err = k8sReadIdentityFile(identityFile); err != nil {
+			return usage("--identity-file: %v", err)
+		}
+	}
 	if tokenFile != "" {
 		if o.token, err = k8sReadSecretFile(a, tokenFile); err != nil {
 			return usage("--enrollment-token-file: %v", err)
@@ -571,7 +577,7 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	case o.dryRun:
 		a.note("aerolvm: dry run: nothing was changed")
 	default:
-		a.note("aerolvm: the cell is installed and linked to Aerol. Sign in with aerolvm login (your SSO or an API token) to make sandboxes, and run aerolvm k8s verify --namespace %s --worker-namespace %s to probe the sandboxes' walls", o.namespace, o.workerNamespace)
+		a.note("aerolvm: the cell is installed and linked to Aerol. Sign in at one of your gateways (kubectl port-forward to the gateway Service, then aerolvm login there): your identity provider signs you in, and the gateway makes your API tokens (aerolvm token create). Then run aerolvm k8s verify --namespace %s --worker-namespace %s to probe the sandboxes' walls", o.namespace, o.workerNamespace)
 	}
 	return exitOK
 }

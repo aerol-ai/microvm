@@ -166,6 +166,74 @@ spec:
                 maximum: 255
                 minimum: 1
                 type: integer
+              chartSettingsRoll:
+                description: |-
+                  ChartSettingsRoll says, per role, what the operator does when a
+                  running pod's chart settings differ from the chart's (#2803). Only
+                  the settings on the role's list count.
+                properties:
+                  gatewayReplaceEvery:
+                    description: |-
+                      GatewayReplaceEvery is the least time between two gateway
+                      replaces: 72h when unset, and never under 1h. A new gateway issues
+                      again, on first use, the certificate of each custom domain it
+                      serves, and the ACME CA limits how often one name gets one. A Go
+                      duration: hours, minutes or seconds, such as 72h; no d.
+                    maxLength: 64
+                    minLength: 1
+                    pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: 'a Go duration that fits: hours, minutes, seconds,
+                        largest unit first, each once, up to 6 digits, such as 720h
+                        or 1h30m'
+                      rule: duration(self) >= duration('0s')
+                  gatewaySettle:
+                    description: |-
+                      GatewaySettle is how long a replacement serves before the gateway
+                      it replaces goes: 60s when unset. A cloud load balancer's health
+                      check takes 10 to 30 s to send to a new node. A Go duration.
+                    maxLength: 64
+                    minLength: 1
+                    pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: 'a Go duration that fits: hours, minutes, seconds,
+                        largest unit first, each once, up to 6 digits, such as 720h
+                        or 1h30m'
+                      rule: duration(self) >= duration('0s')
+                  gateways:
+                    description: |-
+                      Gateways: report (empty too) only says which gateways differ, in
+                      the GatewayPodsCurrent condition. roll also replaces each such
+                      gateway, one at a time: a new one first, then the old one goes, its
+                      open connections cut after 45 s.
+                    enum:
+                    - report
+                    - roll
+                    type: string
+                  servers:
+                    description: |-
+                      Servers: report (empty too) only says which servers differ, in the
+                      ServerPodsCurrent condition. roll also makes each such server again,
+                      one at a time, the leader last, in the servers' one roll
+                      (CellLimitsInSync).
+                    enum:
+                    - report
+                    - roll
+                    type: string
+                  workers:
+                    description: |-
+                      Workers: report (empty too) only says which workers differ, in the
+                      WorkerPodsCurrent condition. roll also retires each such worker by
+                      a decommission (a drain window, then its sandboxes move), one per
+                      zone at a time and only while no zone is short of room, as
+                      maxMachineAge retires old machines.
+                    enum:
+                    - report
+                    - roll
+                    type: string
+                type: object
               edge:
                 description: Edge is the sandbox-link domain and its certificate (C25).
                 properties:
@@ -275,6 +343,8 @@ spec:
                       MaxReplicas caps the gateways. The operator refuses a cap below
                       minReplicas or below one per zone. Zero: no cap.
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   minReplicas:
                     description: |-
@@ -282,6 +352,7 @@ spec:
                       zone. Lowering it retires the surplus. 0 only with
                       orchestrator.controlOnly.
                     format: int32
+                    maximum: 2147483647
                     minimum: 0
                     type: integer
                   nodeSelector:
@@ -289,8 +360,12 @@ spec:
                       type: string
                     type: object
                   resources:
-                    description: ResourceRequirements describes the compute resource
-                      requirements.
+                    description: |-
+                      Resources' quantities have only the pattern, which takes a decimal
+                      exponent (1e1.5) that resource.ParseQuantity refuses (#2833). The
+                      rule parses the keys the operator's pods use, by name: a rule over
+                      every key of maps with no size bound would cost more than the API
+                      server allows.
                     properties:
                       claims:
                         description: |-
@@ -348,6 +423,13 @@ spec:
                           More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                         type: object
                     type: object
+                    x-kubernetes-validations:
+                    - message: limits and requests of cpu, memory and ephemeral-storage
+                        are quantities, such as 500m or 2Gi
+                      rule: (!has(self.limits) || ['cpu', 'memory', 'ephemeral-storage'].all(k,
+                        !(k in self.limits) || isQuantity(string(self.limits[k]))))
+                        && (!has(self.requests) || ['cpu', 'memory', 'ephemeral-storage'].all(k,
+                        !(k in self.requests) || isQuantity(string(self.requests[k]))))
                   service:
                     description: Service is the gateways' own load balancer. Ignored
                       with GatewayRef.
@@ -701,6 +783,7 @@ spec:
                               included. A create past it gets 429 with the code
                               cell_sandbox_limit.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                           maxWorkers:
@@ -708,6 +791,7 @@ spec:
                               MaxWorkers is the most worker nodes the cell admits. A worker that
                               joins past it is refused with the reason worker_limit.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                         required:
@@ -1004,6 +1088,16 @@ spec:
                     - joinURL
                     type: object
                 type: object
+              podTemplatesDigest:
+                description: |-
+                  PodTemplatesDigest is the chart's digest of its pod templates (the
+                  <release>-pod-templates ConfigMap), so a template change bumps
+                  metadata.generation. While it is set and differs from the
+                  ConfigMap the operator reads, no roll makes a server again (#2803):
+                  a half-applied upgrade, or a hand edit of the ConfigMap, then
+                  reaches no running pod. It never starts a roll: the chart's image
+                  is in it. Empty: no check.
+                type: string
               security:
                 description: Security holds node identity and secret settings.
                 properties:
@@ -1121,8 +1215,15 @@ spec:
                         - type: integer
                         - type: string
                         default: 20Gi
+                        description: |-
+                          A quantity's pattern takes a decimal exponent (1e1.5) that
+                          resource.ParseQuantity refuses: stored, it would fail the operator's
+                          read of every AerolCluster in its scope (#2833). The rule parses it.
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
+                        x-kubernetes-validations:
+                        - message: a quantity, such as 20Gi
+                          rule: isQuantity(string(self))
                       storageClassName:
                         type: string
                     required:
@@ -1133,8 +1234,7 @@ spec:
                       type: string
                     type: object
                   resources:
-                    description: ResourceRequirements describes the compute resource
-                      requirements.
+                    description: 'The CEL rule: see GatewaySpec.Resources.'
                     properties:
                       claims:
                         description: |-
@@ -1192,6 +1292,13 @@ spec:
                           More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                         type: object
                     type: object
+                    x-kubernetes-validations:
+                    - message: limits and requests of cpu, memory and ephemeral-storage
+                        are quantities, such as 500m or 2Gi
+                      rule: (!has(self.limits) || ['cpu', 'memory', 'ephemeral-storage'].all(k,
+                        !(k in self.limits) || isQuantity(string(self.limits[k]))))
+                        && (!has(self.requests) || ['cpu', 'memory', 'ephemeral-storage'].all(k,
+                        !(k in self.requests) || isQuantity(string(self.requests[k]))))
                   restoreFrom:
                     description: |-
                       RestoreFrom starts this new cell from a backup of its server 0, as
@@ -1244,7 +1351,12 @@ spec:
                           a volume source's is about 150 KB, which would take the CRD past what
                           a client-side `kubectl apply` stores (256 KB). The API server checks
                           it when the operator makes the restore pod, and the operator checks
-                          that it names one source (refuseRestore).
+                          that it names one source (refuseRestore). With no schema, the API
+                          server stores any object here, so the Go type keeps it as raw JSON
+                          and reads it as a volume source only for the restore (VolumeSource):
+                          a value that is not one (defaultMode: "0644", a string) refuses
+                          that restore, instead of failing the operator's read of every
+                          AerolCluster in its scope (#2833).
                         type: object
                         x-kubernetes-preserve-unknown-fields: true
                     required:
@@ -1271,8 +1383,15 @@ spec:
                         - type: integer
                         - type: string
                         default: 20Gi
+                        description: |-
+                          A quantity's pattern takes a decimal exponent (1e1.5) that
+                          resource.ParseQuantity refuses: stored, it would fail the operator's
+                          read of every AerolCluster in its scope (#2833). The rule parses it.
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
+                        x-kubernetes-validations:
+                        - message: a quantity, such as 20Gi
+                          rule: isQuantity(string(self))
                       storageClassName:
                         type: string
                     required:
@@ -1369,6 +1488,11 @@ spec:
                         can run short of CPU at 500m (docs: kubernetes/node-pools). At least
                         100m. Ignored in pod mode, which has no sandbox share to give up.
                         Empty: the chart's value.
+                        No isQuantity rule, unlike StorageSpec.Size: checked once per pool
+                        (workerPools has no length limit) on a value with no length limit
+                        (controller-gen takes no maxLength on a quantity), its cost is over
+                        the API server's budget. The operator's tolerant read (#2833) holds
+                        a bad one to its cell.
                       pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                       x-kubernetes-int-or-string: true
                     decommission:
@@ -1381,12 +1505,28 @@ spec:
                             start. Default 45m. On eks-managed pools the deadline and the drain
                             window are at most 14m: a managed node group gives up evicting after
                             15 minutes.
+                          maxLength: 64
+                          minLength: 1
+                          pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
                           type: string
+                          x-kubernetes-validations:
+                          - message: 'a Go duration that fits: hours, minutes, seconds,
+                              largest unit first, each once, up to 6 digits, such
+                              as 720h or 1h30m'
+                            rule: duration(self) >= duration('0s')
                         drainWindow:
                           description: |-
                             DrainWindow is the time sandboxes get to end by themselves before
                             the moves start. Default 15m (5m on eks-managed pools, §10.6).
+                          maxLength: 64
+                          minLength: 1
+                          pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
                           type: string
+                          x-kubernetes-validations:
+                          - message: 'a Go duration that fits: hours, minutes, seconds,
+                              largest unit first, each once, up to 6 digits, such
+                              as 720h or 1h30m'
+                            rule: duration(self) >= duration('0s')
                       type: object
                     headroomPercent:
                       description: |-
@@ -1422,14 +1562,17 @@ spec:
                             At most memoryGiB x 1024. Empty: worked out from cpu and memoryGiB to
                             fit any EKS m, c or r machine of that size (workerPodSize).
                           format: int32
+                          maximum: 2147483647
                           minimum: 1025
                           type: integer
                         cpu:
                           format: int32
+                          maximum: 2147483647
                           minimum: 1
                           type: integer
                         memoryGiB:
                           format: int32
+                          maximum: 2147483647
                           minimum: 1
                           type: integer
                       required:
@@ -1442,15 +1585,25 @@ spec:
                         decommission: one per zone at a time, and only while no zone is
                         short of room. Worker NodePools set Karpenter's expireAfter to Never
                         (§10.6), so this is how their machines still get patched. Empty:
-                        never.
+                        never. A Go duration, such as 720h: hours, minutes or seconds, no d.
+                      maxLength: 64
+                      minLength: 1
+                      pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
                       type: string
+                      x-kubernetes-validations:
+                      - message: 'a Go duration that fits: hours, minutes, seconds,
+                          largest unit first, each once, up to 6 digits, such as 720h
+                          or 1h30m'
+                        rule: duration(self) >= duration('0s')
                     maxWorkers:
                       format: int32
+                      maximum: 2147483647
                       minimum: 0
                       type: integer
                     minWorkers:
                       description: MinWorkers is the floor, spread across the zones.
                       format: int32
+                      maximum: 2147483647
                       minimum: 0
                       type: integer
                     name:
@@ -1905,11 +2058,15 @@ spec:
                         type: string
                       podsTotal:
                         format: int32
+                        maximum: 2147483647
+                        minimum: -2147483648
                         type: integer
                       podsUpdated:
                         description: PodsUpdated of PodsTotal gateways and workers
                           run on the new file.
                         format: int32
+                        maximum: 2147483647
+                        minimum: -2147483648
                         type: integer
                       sourceResourceVersion:
                         description: |-
@@ -1965,9 +2122,13 @@ spec:
                 properties:
                   desired:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   ready:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                 required:
                 - desired
@@ -2084,12 +2245,28 @@ spec:
                             start. Default 45m. On eks-managed pools the deadline and the drain
                             window are at most 14m: a managed node group gives up evicting after
                             15 minutes.
+                          maxLength: 64
+                          minLength: 1
+                          pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
                           type: string
+                          x-kubernetes-validations:
+                          - message: 'a Go duration that fits: hours, minutes, seconds,
+                              largest unit first, each once, up to 6 digits, such
+                              as 720h or 1h30m'
+                            rule: duration(self) >= duration('0s')
                         drainWindow:
                           description: |-
                             DrainWindow is the time sandboxes get to end by themselves before
                             the moves start. Default 15m (5m on eks-managed pools, §10.6).
+                          maxLength: 64
+                          minLength: 1
+                          pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
                           type: string
+                          x-kubernetes-validations:
+                          - message: 'a Go duration that fits: hours, minutes, seconds,
+                              largest unit first, each once, up to 6 digits, such
+                              as 720h or 1h30m'
+                            rule: duration(self) >= duration('0s')
                       type: object
                     name:
                       type: string
@@ -2281,6 +2458,8 @@ spec:
                     description: Attempts is how many retries the operator has sent
                       for it.
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   nextTry:
                     description: |-
@@ -2309,9 +2488,13 @@ spec:
                 properties:
                   desired:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   ready:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                 required:
                 - desired
@@ -2367,9 +2550,13 @@ spec:
                 properties:
                   desired:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   ready:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                 required:
                 - desired

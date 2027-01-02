@@ -80,7 +80,15 @@ func managedRun(t *testing.T, env map[string]string, extra map[string]string) (e
 // default one (testdata/eks_stack/managed_install.golden). A change meant
 // shows up here first: check it, then run with AEROLVM_UPDATE_GOLDEN=1.
 func TestEKSStackManagedInstallIsPinned(t *testing.T) {
-	run, pin := managedRun(t, eksManagedInstallerEnv(), nil)
+	pinManagedInstall(t, eksManagedInstallerEnv(), nil, "managed_install.golden")
+}
+
+// pinManagedInstall runs the installer as a managed stack with env and
+// extra, and compares what it does in its cluster with the golden file
+// testdata/eks_stack/<golden>.
+func pinManagedInstall(t *testing.T, env, extra map[string]string, goldenName string) {
+	t.Helper()
+	run, pin := managedRun(t, env, extra)
 	if run.err != nil {
 		t.Fatalf("the installer failed: %v\n%s", run.err, run.output)
 	}
@@ -102,7 +110,7 @@ func TestEKSStackManagedInstallIsPinned(t *testing.T) {
 	// time it ran.
 	got = regexp.MustCompile(`"lastTransitionTime":"[0-9TZ:-]+"`).ReplaceAllString(got, `"lastTransitionTime":"<when it ran>"`)
 	got = regexp.MustCompile(`cas-approved: "[0-9TZ:-]+"`).ReplaceAllString(got, `cas-approved: "<when it ran>"`)
-	golden := filepath.Join(repoRoot(t), "integration-tests", "safety", "testdata", "eks_stack", "managed_install.golden")
+	golden := filepath.Join(repoRoot(t), "integration-tests", "safety", "testdata", "eks_stack", goldenName)
 	if os.Getenv("AEROLVM_UPDATE_GOLDEN") == "1" {
 		if err := os.WriteFile(golden, []byte(got), 0o644); err != nil {
 			t.Fatal(err)

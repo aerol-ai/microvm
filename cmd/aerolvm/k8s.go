@@ -338,8 +338,9 @@ type k8sVerifyOptions struct {
 	// a pod-mode install is probed with the runtimes it offers.
 	probeRuntimesSet bool
 	// noProbes is --no-probes: verify makes no probe sandbox, so it needs
-	// no AerolVM API login. A remote cell's API tokens come from the
-	// orchestrator, which an installer has none of (packaging/eks).
+	// no AerolVM API login. A remote cell's gateways make its API tokens,
+	// for someone who signed in there; right after the install nobody has
+	// (packaging/eks).
 	noProbes       bool
 	skipSignatures bool
 	// sealedProbe runs the sealed probe (k8s_sealedprobe.go), opt-in: it
@@ -687,6 +688,7 @@ func k8sVerify(ctx context.Context, env k8sEnv, o k8sVerifyOptions) []k8sCheck {
 	checks = append(checks, k8sOperatorRights(ctx, env, pods, o.namespace)...)
 	checks = append(checks, k8sSignerRights(ctx, env, pods)...)
 	checks = append(checks, k8sCellLink(ctx, env, pods, o)...)
+	checks = append(checks, k8sIdentitySignIn(pods)...)
 	checks = append(checks, k8sNoDNSToken(pods))
 	checks = append(checks, k8sPrivileged(pods, o.workerNamespace), k8sPrivilegeModes(pods), k8sPoolRuntimes(pods))
 	checks = append(checks, k8sPodSecurity(ctx, env, o, pm)...)
@@ -2284,7 +2286,7 @@ Usage: aerolvm k8s install --managed --kube-context <name>
                            [--adopt-namespace] [--allow-shared-nodes]
                            [--worker-cpu <n>] [--worker-memory <size>] [--worker-headroom 20]
                            [--worker-min-cpu 2] [--worker-min-memory 4Gi]
-                           [--vault-ca-file <pem>]
+                           [--vault-ca-file <pem>] [--identity-file <file>]
                            [--cert-manager-manifest <file>] [--config <file>]
                            [--enroll-timeout 30m] [--edge-timeout 10m]
                            [--no-preflight] [--no-probes] [--no-verify] [--dry-run]
@@ -2318,6 +2320,11 @@ is safe to run again; a re-run goes on from where a run stopped:
     --aws-region and --kms-role-arn, the IAM role (IRSA) the gateways and
     workers use: no AWS key goes in the cluster;
   - the enrollment token in a Secret, until the cell has linked;
+  - the identity file (--identity-file, or identity.file in your values,
+    not both): the issuers your people sign in with and their roles. It
+    goes in the values, and is refused without an https issuer and an
+    admin binding. Without one it warns: nobody can sign in to the cell,
+    and no gateway will make its first API token;
   - the values (your -f files first, the install's last), k8s preflight on
     them, then helm upgrade --install; a network plugin that does not
     enforce NetworkPolicy stops it, unless --accept-unenforced-network-policy,

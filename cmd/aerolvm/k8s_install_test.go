@@ -821,6 +821,8 @@ func TestK8sInstallCommand(t *testing.T) {
 		{append(base, "--vault-addr", "http://v"), "must be https://"},
 		{append(base, "--vault-ca-file", filepath.Join(dir, "none")), "--vault-ca-file"},
 		{append(base, "--vault-ca-file", vault), "no PEM certificate"},
+		{append(base, "--identity-file", filepath.Join(dir, "none")), "--identity-file"},
+		{append(base, "--identity-file", vault), "--identity-file: " + vault},
 		{append(base, "--key-store", "awskms", "--kms-key-arn", "k", "--aws-region", "r", "--kms-role-arn", "x", "--vault-ca-file", vault), "--vault-ca-file is for --key-store vault or openbao"},
 		{append(base, "--worker-memory", "lots"), "--worker-memory \"lots\" is not a memory size"},
 		{append(base, "--worker-min-memory", "x"), "--worker-min-memory \"x\" is not a memory size"},

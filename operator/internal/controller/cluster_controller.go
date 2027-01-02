@@ -178,6 +178,11 @@ type ClusterReconciler struct {
 	// (edge_acme_dns_next.go), dropped with the cluster (forgetNextLogin).
 	nextLoginMu      sync.Mutex
 	nextLoginRefused map[types.NamespacedName]string
+
+	// wantKeys holds each cell's key for the chart settings' want, by
+	// the cell's UID (settingsWantKey): read from its Secret once per
+	// operator run.
+	wantKeys sync.Map
 }
 
 func (r *ClusterReconciler) now() time.Time {
@@ -698,6 +703,11 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	// After the upgrade step: it reads the rollout this one waits for.
 	if err := r.syncCellLimits(ctx, &c, api, nodes, members, merr == nil, upErr == nil); err != nil {
 		logger.Info("keeping the servers' cell limits failed; retrying", "err", err)
+	}
+	// The gateways' chart settings (#2803): reported, and replaced one at
+	// a time in roll mode, after the upgrade step, whose rollout it reads.
+	if err := r.syncGatewaySettings(ctx, &c, nodes, upErr == nil); err != nil {
+		logger.Info("keeping the gateways' chart settings failed; retrying", "err", err)
 	}
 	if limitsErr != nil && trialOf(&c) != nil {
 		// Last: the pods may all match, but a server that reads the file
@@ -1268,7 +1278,10 @@ func (r *ClusterReconciler) ensureGateways(ctx context.Context, c *v1.AerolClust
 	perZone := map[string]int{}
 	var live []v1.AerolNode
 	for _, n := range nodes {
-		if n.Spec.Role == v1.RoleGateway && !ended(n) && n.Annotations[v1.AnnotationDecommission] != "true" {
+		// A gateway the chart-settings roll replaces (AnnotationReplace)
+		// is not live: its replacement is made first, and it is never a
+		// surplus to retire (gateway_settings.go retires it).
+		if n.Spec.Role == v1.RoleGateway && !ended(n) && n.Annotations[v1.AnnotationDecommission] != "true" && n.Annotations[AnnotationReplace] == "" {
 			perZone[n.Spec.Zone]++
 			live = append(live, n)
 		}
@@ -1636,6 +1649,15 @@ func (r *ClusterReconciler) syncEgressFloor(ctx context.Context, c *v1.AerolClus
 		egressFloorReadErrors.Inc()
 		log.FromContext(ctx).Info("cannot read the API server's addresses; the workers keep the last ones", "error", err.Error())
 		return nil
+	}
+	// The chart's own floor (worker.egressDenyFloor) goes in the file too:
+	// a range added to the values reaches running workers at once, with no
+	// roll (#2803). A range taken out stays in an older worker's env until
+	// it is made again: the file only adds.
+	for _, s := range strings.Split(agentEnvValue(&tpl.Spec, envDenyFloor), ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			found = append(found, s)
+		}
 	}
 	body := strings.Join(floorFor(&tpl.Spec, found), "\n") + "\n"
 	dst := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: EgressFloorConfigMap(c.Name), Namespace: ns}}
