@@ -417,11 +417,14 @@ spec:
     {{- /* Go durations only, the CRD's own pattern (#2825): hours, minutes
     or seconds, no d. */}}
     {{- range $k := list "gatewayReplaceEvery" "gatewaySettle" }}
-    {{- with dig "chartSettingsRoll" $k "" $.Values.cluster }}
-    {{- if or (lt (len (toString .)) 2) (gt (len (toString .)) 64) (not (regexMatch "^([0-9]{1,6}(\\.[0-9]{1,9})?h)?([0-9]{1,6}(\\.[0-9]{1,9})?m)?([0-9]{1,6}(\\.[0-9]{1,9})?s)?([0-9]{1,6}(\\.[0-9]{1,9})?ms)?([0-9]{1,6}(\\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\\.[0-9]{1,9})?ns)?$" (toString .))) }}
-    {{- fail (printf "cluster.chartSettingsRoll.%s is a Go duration in hours, minutes or seconds, largest unit first, each unit once, up to 6 digits, such as 72h or 60s, got %q (no d: write 72h for 3 days)" $k (toString .)) }}
+    {{- /* toString, not with: a 0 from the values is a number, and with
+    would drop it. */}}
+    {{- $v := toString (dig "chartSettingsRoll" $k "" $.Values.cluster) }}
+    {{- if ne $v "" }}
+    {{- if or (gt (len $v) 64) (not (regexMatch "^(0|([0-9]{1,6}(\\.[0-9]{1,9})?h)?([0-9]{1,6}(\\.[0-9]{1,9})?m)?([0-9]{1,6}(\\.[0-9]{1,9})?s)?([0-9]{1,6}(\\.[0-9]{1,9})?ms)?([0-9]{1,6}(\\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\\.[0-9]{1,9})?ns)?)$" $v)) }}
+    {{- fail (printf "cluster.chartSettingsRoll.%s is a Go duration in hours, minutes or seconds, largest unit first, each unit once, up to 6 digits, such as 72h or 60s, got %q (no d: write 72h for 3 days)" $k $v) }}
     {{- end }}
-    {{ $k }}: {{ toString . | quote }}
+    {{ $k }}: {{ $v | quote }}
     {{- end }}
     {{- end }}
   {{- /* dig: values kept from an older release (--reuse-values) have no

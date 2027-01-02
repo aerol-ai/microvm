@@ -137,8 +137,8 @@ type ChartSettingsRollSpec struct {
 	// duration: hours, minutes or seconds, such as 72h; no d.
 	// +optional
 	// +kubebuilder:validation:Type=string
-	// +kubebuilder:validation:Pattern=`^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$`
-	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:Pattern=`^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$`
+	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=64
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="a Go duration that fits: hours, minutes, seconds, largest unit first, each once, up to 6 digits, such as 720h or 1h30m"
 	GatewayReplaceEvery *metav1.Duration `json:"gatewayReplaceEvery,omitempty"`
@@ -147,8 +147,8 @@ type ChartSettingsRollSpec struct {
 	// check takes 10 to 30 s to send to a new node. A Go duration.
 	// +optional
 	// +kubebuilder:validation:Type=string
-	// +kubebuilder:validation:Pattern=`^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$`
-	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:Pattern=`^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$`
+	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=64
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="a Go duration that fits: hours, minutes, seconds, largest unit first, each once, up to 6 digits, such as 720h or 1h30m"
 	GatewaySettle *metav1.Duration `json:"gatewaySettle,omitempty"`

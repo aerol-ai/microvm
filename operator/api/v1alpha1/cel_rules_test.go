@@ -138,6 +138,7 @@ func TestCELRules(t *testing.T) {
 		// one past Go's limit is refused, here even without the pattern.
 		{name: "gatewayReplaceEvery 72h", edit: roll("gatewayReplaceEvery", "72h")},
 		{name: "gatewaySettle 1h30m", edit: roll("gatewaySettle", "1h30m")},
+		{name: "gatewaySettle 0", edit: roll("gatewaySettle", "0")},
 		{name: "gatewayReplaceEvery 100000000000h", edit: roll("gatewayReplaceEvery", "100000000000h"), want: "chartSettingsRoll.gatewayReplaceEvery"},
 		{name: "gatewaySettle 2562048h", edit: roll("gatewaySettle", "2562048h"), want: "chartSettingsRoll.gatewaySettle"},
 		{name: "gatewayReplaceEvery three parts past the limit", edit: roll("gatewayReplaceEvery", "999999h999999h999999h"), want: "chartSettingsRoll.gatewayReplaceEvery"},

@@ -34,6 +34,11 @@ func TestChartSettingsRollValue(t *testing.T) {
 		{set: "cluster.chartSettingsRoll.gatewayReplaceEvery=999999h999999h999999h", fail: `got "999999h999999h999999h"`},
 		{set: "cluster.chartSettingsRoll.gatewayReplaceEvery=1h30m", want: `gatewayReplaceEvery: "1h30m"`},
 		{set: "cluster.chartSettingsRoll.gatewaySettle=90", fail: `cluster.chartSettingsRoll.gatewaySettle is a Go duration`},
+		// A plain 0 is a Go duration (settle 0: the old gateway goes as soon
+		// as the new one serves); from --set it is a number, which the chart
+		// must not drop.
+		{set: "cluster.chartSettingsRoll.gatewaySettle=0", want: `gatewaySettle: "0"`},
+		{set: "cluster.chartSettingsRoll.gatewaySettle=00", fail: `got "00"`},
 	} {
 		args := base
 		if tc.set != "" {
