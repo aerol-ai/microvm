@@ -72,10 +72,22 @@ func TestCAFileReloads(t *testing.T) {
 	if f.Pool() != boot {
 		t.Fatal("an unchanged file keeps the pool")
 	}
-	// Another key: refused, and not tried again until the file changes.
+	// A read is not a change: the mark holds no access time.
+	before, _ := statMark(path)
+	if _, err := os.ReadFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := statMark(path); after != before {
+		t.Fatalf("a read moved the mark: %s → %s", before, after)
+	}
+	// Another key: refused, and not tried again until the file changes:
+	// the refused file's mark is kept, so the next Pool is a stat only.
 	writeCA(t, path, caCopy(t, ecKey(t), 2, time.Now().Add(100*time.Hour), true), 2)
-	if f.Pool() != boot || f.Pool() != boot {
+	if f.Pool() != boot {
 		t.Fatal("a CA on another key was taken")
+	}
+	if now, _ := statMark(path); f.mark != now {
+		t.Fatalf("a refused file is read again at every Pool: mark %q, file %q", f.mark, now)
 	}
 	// The same bytes again after a refusal: nothing to take.
 	writeCA(t, path, old, 3)

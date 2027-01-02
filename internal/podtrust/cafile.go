@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/filemark"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 )
 
@@ -105,12 +106,15 @@ func (f *CAFile) take(mark string) error {
 	return nil
 }
 
+// statMark is the file's change key: the same as sandboxd's TLS files
+// (internal/filemark: modification time, size, device, inode, change
+// time; never the access time).
 func statMark(path string) (string, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%d:%d:%v", fi.ModTime().UnixNano(), fi.Size(), fi.Sys()), nil
+	return filemark.Of(fi), nil
 }
 
 // ServerConfigFile is ServerConfig whose client CAs are f's pool at each

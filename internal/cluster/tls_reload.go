@@ -12,6 +12,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/filemark"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 )
 
@@ -181,8 +182,8 @@ func (l *rootsListener) Accept() (net.Conn, error) {
 
 // filesMark is the stat of node.crt, node.key and (when this node reads it
 // again) ca.crt: a change in any of them starts a pass. Each file's key is
-// its modification time, size and fileChange (device, inode, change
-// time), never its access time. Before #2797 the key held the whole
+// filemark.Of: its modification time, size, device, inode and change
+// time, never its access time. Before #2797 the key held the whole
 // stat (fi.Sys()), access time included, so on Linux every read was
 // followed by one more read of the same files.
 func (t *ClusterTLS) filesMark() (string, error) {
@@ -205,11 +206,9 @@ func (t *ClusterTLS) filesMark() (string, error) {
 	return mark, nil
 }
 
-// tlsFileMark is one TLS file's key: the pins file's (fileMark, ca_pins.go)
-// and, beside it, the device, inode and change time.
-func tlsFileMark(fi os.FileInfo) string {
-	return fmt.Sprintf("%d:%d:%s", fi.ModTime().UnixNano(), fi.Size(), fileChange(fi))
-}
+// tlsFileMark is one TLS file's change key (internal/filemark: the one
+// toolboxd's worker CA uses too).
+func tlsFileMark(fi os.FileInfo) string { return filemark.Of(fi) }
 
 // pairSum names the node's certificate and key as read, without keeping a
 // second copy of the key: a pass whose files hold the same bytes changes

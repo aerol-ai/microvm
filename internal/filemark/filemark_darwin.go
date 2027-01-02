@@ -1,6 +1,6 @@
 //go:build darwin
 
-package cluster
+package filemark
 
 import (
 	"fmt"
@@ -8,9 +8,8 @@ import (
 	"syscall"
 )
 
-// fileChange: as on Linux (tls_reload_stat_linux.go), with Darwin's field
-// names. Never the access time.
-func fileChange(fi os.FileInfo) string {
+// change: as on Linux (filemark_linux.go), with Darwin's field names.
+func change(fi os.FileInfo) string {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
 		return ""
