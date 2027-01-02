@@ -4,6 +4,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // The rule on AerolClusterSpec keeps security.externalCA.rolePins.orchestrator
@@ -240,7 +241,9 @@ type ServerSpec struct {
 	// ones. Only a new AerolCluster takes it, and it cannot change.
 	// +optional
 	RestoreFrom *RestoreSpec `json:"restoreFrom,omitempty"`
+	// The CEL rule: see GatewaySpec.Resources.
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="(!has(self.limits) || ['cpu', 'memory', 'ephemeral-storage'].all(k, !(k in self.limits) || isQuantity(string(self.limits[k])))) && (!has(self.requests) || ['cpu', 'memory', 'ephemeral-storage'].all(k, !(k in self.requests) || isQuantity(string(self.requests[k]))))",message="limits and requests of cpu, memory and ephemeral-storage are quantities, such as 500m or 2Gi"
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
@@ -263,11 +266,16 @@ type RestoreSpec struct {
 	// a volume source's is about 150 KB, which would take the CRD past what
 	// a client-side `kubectl apply` stores (256 KB). The API server checks
 	// it when the operator makes the restore pod, and the operator checks
-	// that it names one source (refuseRestore).
+	// that it names one source (refuseRestore). With no schema, the API
+	// server stores any object here, so the Go type keeps it as raw JSON
+	// and reads it as a volume source only for the restore (VolumeSource):
+	// a value that is not one (defaultMode: "0644", a string) refuses
+	// that restore, instead of failing the operator's read of every
+	// AerolCluster in its scope (#2833).
 	// +kubebuilder:validation:Schemaless
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Type=object
-	Volume corev1.VolumeSource `json:"volume"`
+	Volume runtime.RawExtension `json:"volume"`
 	// File is the backup's path in Volume, relative, with no "..".
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=1024
@@ -294,7 +302,11 @@ type RestoreSpec struct {
 
 // StorageSpec is one persistent volume.
 type StorageSpec struct {
+	// A quantity's pattern takes a decimal exponent (1e1.5) that
+	// resource.ParseQuantity refuses: stored, it would fail the operator's
+	// read of every AerolCluster in its scope (#2833). The rule parses it.
 	// +kubebuilder:default="20Gi"
+	// +kubebuilder:validation:XValidation:rule="isQuantity(string(self))",message="a quantity, such as 20Gi"
 	Size resource.Quantity `json:"size"`
 	// +optional
 	StorageClassName *string `json:"storageClassName,omitempty"`
@@ -307,10 +319,13 @@ type GatewaySpec struct {
 	// orchestrator.controlOnly.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
+	// +kubebuilder:validation:Maximum=2147483647
 	MinReplicas int32 `json:"minReplicas,omitempty"`
 	// MaxReplicas caps the gateways. The operator refuses a cap below
 	// minReplicas or below one per zone. Zero: no cap.
 	// +optional
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	MaxReplicas int32 `json:"maxReplicas,omitempty"`
 	// Service is the gateways' own load balancer. Ignored with GatewayRef.
 	// +optional
@@ -319,7 +334,13 @@ type GatewaySpec struct {
 	// Gateway instead of a load balancer (§7.1).
 	// +optional
 	GatewayRef *GatewayRef `json:"gatewayRef,omitempty"`
+	// Resources' quantities have only the pattern, which takes a decimal
+	// exponent (1e1.5) that resource.ParseQuantity refuses (#2833). The
+	// rule parses the keys the operator's pods use, by name: a rule over
+	// every key of maps with no size bound would cost more than the API
+	// server allows.
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="(!has(self.limits) || ['cpu', 'memory', 'ephemeral-storage'].all(k, !(k in self.limits) || isQuantity(string(self.limits[k])))) && (!has(self.requests) || ['cpu', 'memory', 'ephemeral-storage'].all(k, !(k in self.requests) || isQuantity(string(self.requests[k]))))",message="limits and requests of cpu, memory and ephemeral-storage are quantities, such as 500m or 2Gi"
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
@@ -404,12 +425,16 @@ type WorkerPoolSpec struct {
 	// can run short of CPU at 500m (docs: kubernetes/node-pools). At least
 	// 100m. Ignored in pod mode, which has no sandbox share to give up.
 	// Empty: the chart's value.
+	// The rule: see StorageSpec.Size.
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="isQuantity(string(self))",message="a quantity, such as 500m"
 	AgentCPU *resource.Quantity `json:"agentCPU,omitempty"`
 	// MinWorkers is the floor, spread across the zones.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	MinWorkers int32 `json:"minWorkers"`
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	MaxWorkers int32 `json:"maxWorkers"`
 	// HeadroomPercent is how much of each zone's room is kept free; the
 	// operator adds a worker when a zone has less (§10.4).
@@ -451,8 +476,10 @@ type WorkerPoolSpec struct {
 // MachineSpec is one machine's size.
 type MachineSpec struct {
 	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2147483647
 	CPU int32 `json:"cpu"`
 	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2147483647
 	MemoryGiB int32 `json:"memoryGiB"`
 	// AllocatableMemoryMiB is the memory, in MiB, a new machine of this
 	// pool offers to pods (a node's allocatable memory). The worker pod
@@ -468,6 +495,7 @@ type MachineSpec struct {
 	// fit any EKS m, c or r machine of that size (workerPodSize).
 	// +optional
 	// +kubebuilder:validation:Minimum=1025
+	// +kubebuilder:validation:Maximum=2147483647
 	AllocatableMemoryMiB int32 `json:"allocatableMemoryMiB,omitempty"`
 }
 
@@ -831,7 +859,11 @@ type PoolDecommission struct {
 
 // TierStatus counts one tier's nodes.
 type TierStatus struct {
-	Ready   int32 `json:"ready"`
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
+	Ready int32 `json:"ready"`
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	Desired int32 `json:"desired"`
 }
 
@@ -917,6 +949,8 @@ type RolloutRetryStatus struct {
 	Target string `json:"target"`
 	// Attempts is how many retries the operator has sent for it.
 	// +optional
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	Attempts int32 `json:"attempts,omitempty"`
 	// NextTry is when the operator sends the next retry. It is empty from
 	// a retry until the operator sees the rollout fail again: the wait

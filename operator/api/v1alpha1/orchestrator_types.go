@@ -281,8 +281,12 @@ type DataRingRewrapStatus struct {
 	Message string `json:"message,omitempty"`
 	// PodsUpdated of PodsTotal gateways and workers run on the new file.
 	// +optional
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	PodsUpdated int32 `json:"podsUpdated,omitempty"`
 	// +optional
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	PodsTotal int32 `json:"podsTotal,omitempty"`
 }
 
@@ -507,9 +511,11 @@ type TrialSpec struct {
 	// included. A create past it gets 429 with the code
 	// cell_sandbox_limit.
 	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2147483647
 	MaxSandboxes int32 `json:"maxSandboxes"`
 	// MaxWorkers is the most worker nodes the cell admits. A worker that
 	// joins past it is refused with the reason worker_limit.
 	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2147483647
 	MaxWorkers int32 `json:"maxWorkers"`
 }

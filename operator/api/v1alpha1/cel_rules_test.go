@@ -67,13 +67,32 @@ func celRules(s *structuralschema.Structural) int {
 // in a marker fails here, not only in the chart's renders checksum.
 func TestCELRules(t *testing.T) {
 	s := specSchema(t)
-	if n := celRules(s); n != 10 {
-		t.Fatalf("the spec has %d CEL rules; this test covers 10: add the new one here", n)
+	if n := celRules(s); n != 15 {
+		t.Fatalf("the spec has %d CEL rules; this test covers 15: add the new one here", n)
 	}
 	// chartSettingsRoll's durations as the API server decodes them: a
 	// string the Go types cannot hold, such as one past Go's limit.
 	roll := func(field, value string) func(u map[string]any) {
 		return func(u map[string]any) { u["chartSettingsRoll"] = map[string]any{field: value} }
+	}
+	// set puts value at path in the spec as the API server decodes it,
+	// making the maps on the way.
+	set := func(value any, path ...string) func(u map[string]any) {
+		return func(u map[string]any) {
+			m := u
+			for _, k := range path[:len(path)-1] {
+				next, ok := m[k].(map[string]any)
+				if !ok {
+					next = map[string]any{}
+					m[k] = next
+				}
+				m = next
+			}
+			m[path[len(path)-1]] = value
+		}
+	}
+	setPool := func(field string, value any) func(u map[string]any) {
+		return func(u map[string]any) { u["workerPools"].([]any)[0].(map[string]any)[field] = value }
 	}
 	// A worker pool with durations set as the API server decodes them: a
 	// string the Go types cannot hold, such as one past Go's limit.
@@ -166,6 +185,18 @@ func TestCELRules(t *testing.T) {
 		{name: "drainWindow 2562048h", obj: pools, edit: pool("drainWindow", "2562048h"), want: "workerPools[0].decommission.drainWindow"},
 		{name: "deadline three parts past the limit", obj: pools, edit: pool("deadline", "999999h999999h999999h"), want: "workerPools[0].decommission.deadline"},
 		{name: "maxMachineAge 3d", obj: pools, edit: pool("maxMachineAge", "3d"), want: "workerPools[0].maxMachineAge"},
+		// Quantities (#2833): the pattern takes a decimal exponent that
+		// resource.ParseQuantity refuses; the rules parse the value.
+		{name: "storage 20Gi", edit: set("20Gi", "servers", "storage", "size")},
+		{name: "storage as a number", edit: set(int64(21474836480), "servers", "storage", "size")},
+		{name: "storage 1e1.5", edit: set("1e1.5", "servers", "storage", "size"), want: "servers.storage.size"},
+		{name: "log storage 1e1.5", edit: set("1e1.5", "servers", "logStorage", "size"), want: "servers.logStorage.size"},
+		{name: "agentCPU 500m", obj: pools, edit: setPool("agentCPU", "500m")},
+		{name: "agentCPU 1e1.5", obj: pools, edit: setPool("agentCPU", "1e1.5"), want: "workerPools[0].agentCPU"},
+		{name: "server resources", edit: set(map[string]any{"cpu": "2", "memory": "4Gi", "nvidia.com/gpu": int64(1)}, "servers", "resources", "limits")},
+		{name: "server cpu limit 1e1.5", edit: set(map[string]any{"cpu": "1e1.5"}, "servers", "resources", "limits"), want: "servers.resources"},
+		{name: "gateway memory request 1e1.5", edit: set(map[string]any{"memory": "1e1.5"}, "gateways", "resources", "requests"), want: "gateways.resources"},
+		{name: "gateway ephemeral-storage limit 2Gi", edit: set(map[string]any{"ephemeral-storage": "2Gi"}, "gateways", "resources", "limits")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obj := toUnstructured(t, tc.obj)

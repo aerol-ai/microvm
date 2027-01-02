@@ -236,3 +236,53 @@ func TestDurationFieldsTakeGoDurationsOnly(t *testing.T) {
 		}
 	}
 }
+
+// Every int32 property in the generated CRDs is bounded inside int32 (or
+// an enum): an API server that does not check format: int32 (1.30 to
+// about 1.34) would store a larger number, and the operator's typed
+// decode would then fail its read of every AerolCluster or AerolNode in
+// its scope (#2833).
+func TestInt32PropertiesAreBounded(t *testing.T) {
+	for _, file := range []string{
+		"../config/crd/aerolvm.io_aerolclusters.yaml", "../config/crd/aerolvm.io_aerolnodes.yaml",
+		"../../charts/aerolvm/crds/aerolvm.io_aerolclusters.yaml", "../../charts/aerolvm/crds/aerolvm.io_aerolnodes.yaml",
+	} {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var crd apiextensionsv1.CustomResourceDefinition
+		if err := yaml.Unmarshal(raw, &crd); err != nil || len(crd.Spec.Versions) != 1 || crd.Spec.Versions[0].Schema == nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		found := 0
+		var walk func(path string, s *apiextensionsv1.JSONSchemaProps)
+		walk = func(path string, s *apiextensionsv1.JSONSchemaProps) {
+			if s == nil {
+				return
+			}
+			if s.Type == "integer" && s.Format == "int32" {
+				found++
+				if len(s.Enum) == 0 && (s.Maximum == nil || *s.Maximum > 2147483647 || s.Minimum == nil || *s.Minimum < -2147483648) {
+					t.Errorf("%s: %s is an int32 with no bounds inside int32", file, path)
+				}
+			}
+			for name, p := range s.Properties {
+				walk(path+"."+name, &p)
+			}
+			if s.Items != nil {
+				walk(path+"[]", s.Items.Schema)
+			}
+			if s.AdditionalProperties != nil {
+				walk(path+"{}", s.AdditionalProperties.Schema)
+			}
+			for i := range s.AnyOf {
+				walk(path, &s.AnyOf[i])
+			}
+		}
+		walk("", crd.Spec.Versions[0].Schema.OpenAPIV3Schema)
+		if found == 0 {
+			t.Fatalf("%s: no int32 property: the walk is wrong", file)
+		}
+	}
+}

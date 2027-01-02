@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -125,7 +126,7 @@ func restoreCluster() *v1.AerolCluster {
 	c := testCluster()
 	c.Spec.Servers.RestoreFrom = &v1.RestoreSpec{
 		ID: "r1", File: "backups/server-0.tar.gz", SHA256: strings.Repeat("ab", 32), ClusterID: "sha256:" + strings.Repeat("0", 64),
-		Volume: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "backup", ReadOnly: true}},
+		Volume: v1.RawVolume(corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "backup", ReadOnly: true}}),
 	}
 	return c
 }
@@ -158,10 +159,16 @@ func TestRefuseRestore(t *testing.T) {
 			c.Spec.Security.ExternalCA = &v1.ExternalCASpec{IssuerRef: v1.IssuerRef{Kind: "ClusterIssuer", Name: "bank-ca"}}
 		}, "nodeCertSecret is required with security.externalCA"},
 		{"the Secret without an external CA", func(c *v1.AerolCluster) { c.Spec.Servers.RestoreFrom.NodeCertSecret = "s0" }, "only for security.externalCA"},
-		{"no volume source", func(c *v1.AerolCluster) { c.Spec.Servers.RestoreFrom.Volume = corev1.VolumeSource{} }, "names 0 volume sources"},
+		{"no volume source", func(c *v1.AerolCluster) { c.Spec.Servers.RestoreFrom.Volume = v1.RawVolume(corev1.VolumeSource{}) }, "names 0 volume sources"},
 		{"two volume sources", func(c *v1.AerolCluster) {
-			c.Spec.Servers.RestoreFrom.Volume.EmptyDir = &corev1.EmptyDirVolumeSource{}
+			c.Spec.Servers.RestoreFrom.Volume = v1.RawVolume(corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "backup"}, EmptyDir: &corev1.EmptyDirVolumeSource{}})
 		}, "names 2 volume sources"},
+		// The CRD keeps no schema for the volume: an object the restore
+		// pod could not take is stored, and refused here (#2833).
+		{"a volume that is not a volume source", func(c *v1.AerolCluster) {
+			c.Spec.Servers.RestoreFrom.Volume = runtime.RawExtension{Raw: []byte(`{"secret":{"secretName":"b","defaultMode":"0644"}}`)}
+		}, "servers.restoreFrom.volume is not a volume source a pod takes"},
 	} {
 		c := restoreCluster()
 		tc.edit(c)

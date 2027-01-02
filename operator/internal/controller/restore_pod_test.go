@@ -67,7 +67,7 @@ func TestRestorePod(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := restoreCluster()
-			c.Spec.Servers.RestoreFrom.Volume = tc.volume
+			c.Spec.Servers.RestoreFrom.Volume = v1.RawVolume(tc.volume)
 			if tc.external {
 				c.Spec.Security.ExternalCA = &v1.ExternalCASpec{IssuerRef: v1.IssuerRef{Kind: "ClusterIssuer", Name: "bank-ca"}}
 				c.Spec.Servers.RestoreFrom.NodeCertSecret = "server-0-tls"
@@ -165,7 +165,7 @@ func TestRestorePod(t *testing.T) {
 				b.CSI != nil && !*b.CSI.ReadOnly:
 				t.Fatalf("the backup is not read only: %+v", b)
 			}
-			if c.Spec.Servers.RestoreFrom.Volume.PersistentVolumeClaim != nil && c.Spec.Servers.RestoreFrom.Volume.PersistentVolumeClaim.ReadOnly {
+			if spec, _ := c.Spec.Servers.RestoreFrom.VolumeSource(); spec.PersistentVolumeClaim != nil && spec.PersistentVolumeClaim.ReadOnly {
 				t.Fatal("the spec's volume was changed")
 			}
 			if tc.external {

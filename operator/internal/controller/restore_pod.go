@@ -118,14 +118,18 @@ func restorePod(t corev1.PodTemplateSpec, c *v1.AerolCluster, logPVC string, sha
 		used[m.Name] = true
 	}
 	pod.Spec.Volumes = slices.DeleteFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return !used[v.Name] })
-	backup := rf.Volume.DeepCopy()
+	// A fresh decode: setting ReadOnly below changes nothing in the spec.
+	backup, err := rf.VolumeSource()
+	if err != nil {
+		return nil, fmt.Errorf("servers.restoreFrom.volume: %w", err)
+	}
 	switch {
 	case backup.PersistentVolumeClaim != nil:
 		backup.PersistentVolumeClaim.ReadOnly = true
 	case backup.CSI != nil:
 		backup.CSI.ReadOnly = ptr(true)
 	}
-	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: restoreBackupVolume, VolumeSource: *backup})
+	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: restoreBackupVolume, VolumeSource: backup})
 	if externalCA(c) {
 		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: restoreTLSVolume, VolumeSource: corev1.VolumeSource{
 			Secret: &corev1.SecretVolumeSource{
