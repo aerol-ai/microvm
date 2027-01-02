@@ -588,8 +588,11 @@ func (r *ClusterReconciler) writeStatusCheckingJoin(ctx context.Context, c *v1.A
 			r.event(c, corev1.EventTypeWarning, "TrustAnchorDropped", trustAnchorDroppedWords)
 		}
 		r.setCondition(c, CondTrustAnchorStored, metav1.ConditionFalse, "FieldDropped", trustAnchorDroppedWords)
+		// The pass's own resync, not a faster one: writing again soon
+		// stores nothing more until the CRDs are brought up, and the
+		// record is put back from the Issuer Secret at every pass.
 		if !sent || c.Status.JoinProxyHeaderRequiredAt != nil {
-			return ctrl.Result{RequeueAfter: time.Minute}, r.Status().Update(ctx, c)
+			return res, r.Status().Update(ctx, c)
 		}
 	}
 	if !sent || c.Status.JoinProxyHeaderRequiredAt != nil {

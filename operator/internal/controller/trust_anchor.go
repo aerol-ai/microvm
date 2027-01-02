@@ -227,19 +227,29 @@ func stampAnchorMove(s *corev1.Secret, st *v1.TrustAnchorStatus) {
 // status does not hold it: the operator stopped between the Secret's
 // Update and the pass's status write, which would otherwise lose the
 // record for good (the next pass finds nothing left to move).
-func (r *ClusterReconciler) restoreAnchorMove(c *v1.AerolCluster, s *corev1.Secret) {
+//
+// Only a record of the copy in ca.crt now (anchor) is put back: a hand edit
+// of the annotation cannot make status name a copy that is not there.
+// Nothing is told again: the move's event went out with the move (or was
+// lost with it), and with a CRD that drops the field, every pass puts the
+// record back, so an event here would go out again at each restart.
+func (r *ClusterReconciler) restoreAnchorMove(c *v1.AerolCluster, s *corev1.Secret, anchor *x509.Certificate) {
 	raw := s.Annotations[annotationAnchorMove]
-	if raw == "" {
+	if raw == "" || anchor == nil {
 		return
 	}
 	var st v1.TrustAnchorStatus
 	if err := json.Unmarshal([]byte(raw), &st); err != nil || st.SHA256 == "" {
 		return
 	}
+	if sum := sha256.Sum256(anchor.Raw); st.SHA256 != hex.EncodeToString(sum[:]) {
+		return
+	}
 	if cur := c.Status.TrustAnchor; cur != nil && cur.SHA256 == st.SHA256 {
 		return
 	}
-	r.recordAnchorMove(c, &st)
+	c.Status.TrustAnchor = &st
+	setAnchorNotAfter(c, st.NotAfter.Time)
 }
 
 func setAnchorNotAfter(c *v1.AerolCluster, t time.Time) {

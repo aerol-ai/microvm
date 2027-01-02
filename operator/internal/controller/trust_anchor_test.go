@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"strings"
@@ -127,6 +128,20 @@ func TestCellTakesTheCustomersRenewedRoot(t *testing.T) {
 			if !hasEvent(evs, "TrustAnchorMoved", "renewal/") || anchorGauge(t, c) != float64(renewed.NotAfter.Unix()) {
 				t.Fatalf("events = %v, gauge %v", evs, anchorGauge(t, c))
 			}
+			// The status write after the install was lost (the operator
+			// stopped): the next pass puts the record back from the Issuer
+			// Secret, the same record, and tells nothing again.
+			moved := c.Status.TrustAnchor
+			c.Status.TrustAnchor = nil
+			dropSubCAFetch(r)
+			r.reconcileSubCARenewal(ctx, c, api)
+			got := c.Status.TrustAnchor
+			if got == nil || got.SHA256 != moved.SHA256 || got.Source != moved.Source {
+				t.Fatalf("status after a lost write = %+v; want the install's record", got)
+			}
+			if hasEvent(subCAEvents(r), "TrustAnchorMoved") {
+				t.Fatal("a restored record was told again")
+			}
 		})
 	}
 }
@@ -186,6 +201,21 @@ func TestCellTakesAPersonsAnchor(t *testing.T) {
 	// metav1.Time keeps whole seconds in JSON, as the API server does.
 	if got == nil || got.SHA256 != moved.SHA256 || got.Source != moved.Source || got.MovedAt.Unix() != moved.MovedAt.Unix() {
 		t.Fatalf("status.trustAnchor after a lost write = %+v; want the move's record %+v", got, moved)
+	}
+	// A record edited by hand to name another copy than the one in ca.crt
+	// is not put back.
+	s = readSecret(t, cl, subCASecretName)
+	forged := *moved
+	forged.SHA256 = strings.Repeat("ab", 32)
+	raw, _ := json.Marshal(&forged)
+	s.Annotations[annotationAnchorMove] = string(raw)
+	if err := cl.Update(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	c.Status.TrustAnchor = nil
+	r.reconcileSubCARenewal(ctx, c, api)
+	if c.Status.TrustAnchor != nil {
+		t.Fatalf("a record of a copy ca.crt does not hold was put back: %+v", c.Status.TrustAnchor)
 	}
 
 	for name, make := range map[string]func(p *subCAPKI) *x509.Certificate{
@@ -303,6 +333,45 @@ func TestAnchorOnlyRenewalWaitsThirtyDaysAfterAnInstall(t *testing.T) {
 	r.reconcileSubCARenewal(ctx, c, api)
 	if count("request") != 2 {
 		t.Fatalf("no renewal for the root 31 days after the install (calls %v)", api.subCACalls)
+	}
+}
+
+// The brake holds back renewals for the root alone, never one for the
+// sub-CA's own end. A root near its end caps the sub-CA it signs (as
+// cert-manager does), so the sub-CA installed for the root can itself
+// near its end within 30 days of that install: a renewal must open then.
+func TestSubCARenewalOpensNearItsEndSoonAfterAnInstall(t *testing.T) {
+	ctx := context.Background()
+	p := &subCAPKI{t: t, rootKey: newECKey(t), subKey: newECKey(t)}
+	p.root = signCert(t, &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "bank root"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(80 * 24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}, nil, &p.rootKey.PublicKey, p.rootKey)
+	p.sub = signCert(t, subCATmpl(2, 70*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey)
+	c := cellCluster()
+	r, api, _ := clusterRig(t, c, caIssuer(subCASecretName), p.caSecret())
+	count := func() int { return strings.Count(strings.Join(api.subCACalls, ","), "request") }
+	// The root is near its end, the sub-CA not yet: a renewal for the root.
+	r.reconcileSubCARenewal(ctx, c, api)
+	if count() != 1 || api.subCA.State() != subcawire.StatePending {
+		t.Fatalf("no renewal for the root: %v", api.subCACalls)
+	}
+	// Signed and installed, capped by the root: 75 days.
+	api.subCA.Certificate = certPEM(p.renew(func(c *x509.Certificate) { c.NotAfter = time.Now().Add(75 * 24 * time.Hour) }))
+	dropSubCAFetch(r)
+	r.reconcileSubCARenewal(ctx, c, api)
+	if api.subCA.State() != subcawire.StateInstalled {
+		t.Fatalf("not installed: %v", subCAEvents(r))
+	}
+	// 20 days on, 55 days left: the sub-CA's own end, within 30 days of
+	// the install. A renewal opens.
+	base := time.Now()
+	r.Now = func() time.Time { return base.Add(20 * 24 * time.Hour) }
+	dropSubCAFetch(r)
+	r.reconcileSubCARenewal(ctx, c, api)
+	if count() != 2 {
+		t.Fatalf("the sub-CA near its own end got no renewal within 30 days of an install: %v", api.subCACalls)
 	}
 }
 
@@ -479,9 +548,10 @@ func TestReissueForTheAnchorIsPaced(t *testing.T) {
 }
 
 // A CRD that drops status.trustAnchor is said, as #2811's field is: the
-// condition TrustAnchorStored False (FieldDropped), one Warning, and a
-// retry each minute. The condition stays through the passes that send no
-// record; a write that keeps one clears it.
+// condition TrustAnchorStored False (FieldDropped) and one Warning. The
+// pass keeps its own resync: writing again sooner stores nothing. The
+// condition stays through the passes that send no record; a write that
+// keeps one clears it.
 func TestTrustAnchorDroppedByAnOldCRD(t *testing.T) {
 	ctx := context.Background()
 	c := cellCluster()
@@ -504,8 +574,8 @@ func TestTrustAnchorDroppedByAnOldCRD(t *testing.T) {
 	pass := ctrl.Result{RequeueAfter: 30 * time.Second}
 	for range 2 {
 		cur.Status.TrustAnchor = &v1.TrustAnchorStatus{NotAfter: metav1.Now(), SHA256: "x", Key: "k", MovedAt: metav1.Now(), Source: "renewal/x"}
-		if res, err := r.writeStatusCheckingJoin(ctx, &cur, pass); err != nil || res.RequeueAfter != time.Minute {
-			t.Fatalf("a dropped record: %+v, %v", res, err)
+		if res, err := r.writeStatusCheckingJoin(ctx, &cur, pass); err != nil || res != pass {
+			t.Fatalf("a dropped record: %+v, %v; want the pass's own resync", res, err)
 		}
 	}
 	cond := meta.FindStatusCondition(cur.Status.Conditions, CondTrustAnchorStored)

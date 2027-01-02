@@ -325,7 +325,7 @@ func (r *ClusterReconciler) renewOwnSubCA(ctx context.Context, c *v1.AerolCluste
 		aerr = errNoCACrt
 	}
 	r.noAnchor(c, secretName, aerr)
-	r.restoreAnchorMove(c, &s)
+	r.restoreAnchorMove(c, &s, anchor)
 	if anchor != nil {
 		setAnchorNotAfter(c, anchor.NotAfter)
 	}
