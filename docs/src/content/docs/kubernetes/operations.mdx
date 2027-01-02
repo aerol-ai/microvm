@@ -114,7 +114,7 @@ kubectl -n aerolvm-system patch aerolcluster <name> --type=json -p '[{"op": "rep
 
 In the path, the `0` after `workerPools` is the pool's place in the list, counting from 0. The other two fields are at `/spec/workerPools/<i>/decommission/drainWindow` and `/spec/workerPools/<i>/decommission/deadline`, where `<i>` is that place.
 
-On Kubernetes 1.30 and later, a value already stored does not block a change to the other fields, so each patch goes through while another field is still bad. Fix each bad field the same way.
+On Kubernetes 1.30 and later, the CRD's checks do not block a change to the other fields while a stored value is still bad. But while the operator runs, its webhook refuses a change to such a cell's spec that leaves any value it cannot read: fix every bad field in one patch (the refusal names the first one left). A change to the cell's metadata alone, such as taking off a finalizer, goes through.
 
 **Other values the operator could not read.** The same happened with three more kinds of value:
 

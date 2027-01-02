@@ -106,3 +106,59 @@ func TestClusterNames(t *testing.T) {
 		t.Fatalf("an unreadable object is left to the API server's schema check: %+v", resp.Result)
 	}
 }
+
+// cellJSON is an AerolCluster as the API server sends it to the webhook.
+func cellJSON(finalizers, spec string) []byte {
+	return []byte(`{"apiVersion":"aerolvm.io/v1alpha1","kind":"AerolCluster","metadata":{"name":"prod","namespace":"` + ns +
+		`","finalizers":[` + finalizers + `]},"spec":` + spec + `}`)
+}
+
+// What the operator could not read is refused, create or update, with the
+// field (#2833). With a ratchet: an update of a cell already held is
+// refused only if it changes the spec, so a change to its metadata alone
+// (a finalizer taken off) goes through, and the cell can still be deleted.
+func TestClusterNamesRefusesWhatTheOperatorCannotRead(t *testing.T) {
+	good := `{"version":"v0.8.3","workerPools":[{"name":"general","maxMachineAge":"720h"}]}`
+	bad := `{"version":"v0.8.3","workerPools":[{"name":"general","maxMachineAge":"3d"}]}`
+	worse := `{"version":"v0.8.4","workerPools":[{"name":"general","maxMachineAge":"3d"}]}`
+	fin := `"aerolvm.io/cleanup"`
+	req := func(op admissionv1.Operation, obj, old []byte) admission.Request {
+		r := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Operation: op, Namespace: ns, Object: runtime.RawExtension{Raw: obj}}}
+		if old != nil {
+			r.OldObject = runtime.RawExtension{Raw: old}
+		}
+		return r
+	}
+	for _, tc := range []struct {
+		name string
+		req  admission.Request
+		want string // "" when allowed
+	}{
+		{name: "a create that reads", req: req(admissionv1.Create, cellJSON("", good), nil)},
+		{name: "a create the operator cannot read", req: req(admissionv1.Create, cellJSON("", bad), nil),
+			want: "spec.workerPools[0].maxMachineAge"},
+		{name: "an update that breaks a cell that read", req: req(admissionv1.Update, cellJSON(fin, bad), cellJSON(fin, good)),
+			want: "spec.workerPools[0].maxMachineAge"},
+		{name: "a held cell's finalizer taken off", req: req(admissionv1.Update, cellJSON("", bad), cellJSON(fin, bad))},
+		{name: "a held cell's spec changed, still unreadable", req: req(admissionv1.Update, cellJSON(fin, worse), cellJSON(fin, bad)),
+			want: "fix every such value in the same change"},
+		{name: "a held cell fixed", req: req(admissionv1.Update, cellJSON(fin, good), cellJSON(fin, bad))},
+		{name: "an update that reads", req: req(admissionv1.Update, cellJSON(fin, good), cellJSON(fin, good))},
+		{name: "a delete", req: req(admissionv1.Delete, cellJSON(fin, bad), nil)},
+		{name: "metadata that does not read: the API server's", req: req(admissionv1.Update, []byte(`{"metadata":"x"}`), cellJSON(fin, bad))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := (&ClusterNames{}).Handle(context.Background(), tc.req)
+			if resp.Allowed != (tc.want == "") {
+				t.Fatalf("allowed = %v, want %v: %+v", resp.Allowed, tc.want == "", resp.Result)
+			}
+			if tc.want != "" && !strings.Contains(resp.Result.Message, tc.want) {
+				t.Fatalf("message %q, want %q", resp.Result.Message, tc.want)
+			}
+		})
+	}
+	// The specs compare as JSON, not as text.
+	if !sameSpec([]byte(`{"spec":{"a":1,"b":[2]}}`), []byte(`{"spec": {"b": [2], "a": 1}}`)) || sameSpec([]byte(`{"spec":{"a":1}}`), []byte(`x`)) {
+		t.Fatal("sameSpec")
+	}
+}

@@ -486,8 +486,11 @@ go on.
 **Fix.**
 
 - Set the field to a value that fits, in your Helm values or with a JSON
-  patch of that one field (see [Upgrade](https://microvm.aerol.ai/kubernetes/operations/#upgrade)
+  patch (see [Upgrade](https://microvm.aerol.ai/kubernetes/operations/#upgrade)
   in the docs). The cell goes on at the next change. No restart is needed.
+  While the operator runs, its webhook refuses a change to the spec that
+  leaves any value it cannot read, and names it: fix every bad field in
+  one change.
 - A held cell can be deleted at once: the operator puts no finalizer on an
   AerolCluster, and the cell's nodes, pods and Secrets go with it (owner
   references).
