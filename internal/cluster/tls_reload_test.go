@@ -348,6 +348,53 @@ func TestClusterTLSReloadHandshakeAfterTheOldCopyEnds(t *testing.T) {
 	}
 }
 
+// Reading the files is not a change, and the same bytes written again are
+// nothing to take: the mark has no access time, and a pass over equal
+// bytes keeps the served certificate and pool, moves no metric, counts no
+// reload and writes no audit record.
+func TestClusterTLSReloadSameBytesIsNoChange(t *testing.T) {
+	p := newAnchorPKI(t)
+	old := p.root(time.Now().Add(time.Hour), nil, nil)
+	dir := p.anchorNode("node-a", old)
+	ct, err := loadClusterTLS(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audited := 0
+	ct.setAnchorAudit(func(AnchorReload) { audited++ })
+	before, err := ct.filesMark()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{tlsCAFile, tlsNodeCertFile, tlsNodeKeyFile} {
+		_ = mustRead(t, filepath.Join(dir, name))
+	}
+	if after, _ := ct.filesMark(); after != before {
+		t.Fatalf("a read changed the mark:\n%s\n%s", before, after)
+	}
+	cert, pool := ct.live.Load().cert, ct.roots()
+	reloads, failures := clusterTLSCAReloads.Value(), clusterTLSReloadFailures.Value()
+	writeTLSFiles(t, dir, map[string][]byte{
+		tlsCAFile:       mustRead(t, filepath.Join(dir, tlsCAFile)),
+		tlsNodeCertFile: mustRead(t, filepath.Join(dir, tlsNodeCertFile)),
+		tlsNodeKeyFile:  mustRead(t, filepath.Join(dir, tlsNodeKeyFile)),
+	})
+	if m, _ := ct.filesMark(); m == before {
+		t.Fatal("a rewrite did not move the mark")
+	}
+	got, err := ct.certificateForHandshake()
+	if err != nil || got != cert || ct.live.Load().cert != cert || ct.roots() != pool {
+		t.Fatalf("the same bytes swapped the certificate or the pool: %v", err)
+	}
+	if m, _ := ct.filesMark(); ct.live.Load().mark != m {
+		t.Fatal("the mark must move, so the next pass is a stat only")
+	}
+	if clusterTLSCAReloads.Value() != reloads || clusterTLSReloadFailures.Value() != failures || audited != 0 {
+		t.Fatalf("the same bytes counted or audited: reloads %d→%d failures %d→%d audited %d",
+			reloads, clusterTLSCAReloads.Value(), failures, clusterTLSReloadFailures.Value(), audited)
+	}
+}
+
 // A node that missed the date recovers with no restart: its root's old
 // copy has already run out when the renewed one arrives, and the pass
 // checks the node's certificate under the new copy, the one it is about
@@ -436,9 +483,9 @@ func TestClusterTLSReloadFailsClosed(t *testing.T) {
 		if err != nil || ct.live.Load() == nil {
 			t.Fatalf("the first pass reads the files: %v", err)
 		}
-		// The same certificate; maybe read again, as the stat mark holds the
-		// file's access time on Linux and the first read moved it.
-		if again, err := ct.certificateForHandshake(); err != nil || !slices.Equal(again.Certificate[0], first.Certificate[0]) {
+		// The same certificate object: the first pass's reads moved no
+		// mark (no access time in it), and equal bytes swap nothing.
+		if again, err := ct.certificateForHandshake(); err != nil || again != first {
 			t.Fatalf("an unchanged second pass: %v", err)
 		}
 		// A loaded ca.crt that is not a CA bundle: the pass cannot compare,

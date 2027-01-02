@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"expvar"
@@ -54,7 +55,9 @@ type liveTLS struct {
 	pem  []byte
 	cas  []*x509.Certificate
 	cert *tls.Certificate
-	mark string
+	// pairSum is pairSum of node.crt and node.key as read for cert.
+	pairSum [sha256.Size]byte
+	mark    string
 }
 
 // AnchorReload is one CA certificate in ca.crt moved to a renewed copy:
@@ -177,7 +180,11 @@ func (l *rootsListener) Accept() (net.Conn, error) {
 }
 
 // filesMark is the stat of node.crt, node.key and (when this node reads it
-// again) ca.crt: a change in any of them starts a pass.
+// again) ca.crt: a change in any of them starts a pass. Each file's key is
+// its modification time, size and fileChange (device, inode, change
+// time), never its access time. Before #2797 the key held the whole
+// stat (fi.Sys()), access time included, so on Linux every read was
+// followed by one more read of the same files.
 func (t *ClusterTLS) filesMark() (string, error) {
 	certInfo, err := os.Stat(t.certPath)
 	if err != nil {
@@ -187,17 +194,34 @@ func (t *ClusterTLS) filesMark() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cluster tls: stat node key: %w", err)
 	}
-	mark := fmt.Sprintf("%d:%d:%v:%d:%d:%v",
-		certInfo.ModTime().UnixNano(), certInfo.Size(), certInfo.Sys(),
-		keyInfo.ModTime().UnixNano(), keyInfo.Size(), keyInfo.Sys())
+	mark := tlsFileMark(certInfo) + ";" + tlsFileMark(keyInfo)
 	if t.caPath != "" {
 		caInfo, err := os.Stat(t.caPath)
 		if err != nil {
 			return "", fmt.Errorf("cluster tls: stat ca: %w", err)
 		}
-		mark += fmt.Sprintf(":%d:%d:%v", caInfo.ModTime().UnixNano(), caInfo.Size(), caInfo.Sys())
+		mark += ";" + tlsFileMark(caInfo)
 	}
 	return mark, nil
+}
+
+// tlsFileMark is one TLS file's key: the pins file's (fileMark, ca_pins.go)
+// and, beside it, the device, inode and change time.
+func tlsFileMark(fi os.FileInfo) string {
+	return fmt.Sprintf("%d:%d:%s", fi.ModTime().UnixNano(), fi.Size(), fileChange(fi))
+}
+
+// pairSum names the node's certificate and key as read, without keeping a
+// second copy of the key: a pass whose files hold the same bytes changes
+// nothing.
+func pairSum(certPEM, keyPEM []byte) [sha256.Size]byte {
+	h := sha256.New()
+	h.Write(certPEM)
+	h.Write([]byte{0})
+	h.Write(keyPEM)
+	var out [sha256.Size]byte
+	copy(out[:], h.Sum(nil))
+	return out
 }
 
 // reload is one pass: when a file changed, it reads all three, checks
@@ -250,7 +274,29 @@ func (t *ClusterTLS) reload() (*tls.Certificate, error) {
 			}
 		}
 	}
-	cert, err := tls.LoadX509KeyPair(t.certPath, t.keyPath)
+	certPEM, err := os.ReadFile(t.certPath)
+	if err != nil {
+		return t.lastGoodCertificate(fmt.Errorf("cluster tls: reload node keypair: %w", err))
+	}
+	keyPEM, err := os.ReadFile(t.keyPath)
+	if err != nil {
+		return t.lastGoodCertificate(fmt.Errorf("cluster tls: reload node keypair: %w", err))
+	}
+	sum := pairSum(certPEM, keyPEM)
+	if l := t.live.Load(); l != nil && len(moved) == 0 && bytes.Equal(caPEM, l.pem) && sum == l.pairSum {
+		// The same bytes (a file written again as it was, a volume swapped
+		// with the same content): nothing to take. The served certificate
+		// and pool stay the same objects; only the mark moves. No metric,
+		// no log, no audit record.
+		next := *l
+		next.mark = mark
+		t.certMu.Lock()
+		t.live.Store(&next)
+		t.certMark = mark
+		t.certMu.Unlock()
+		return l.cert, nil
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return t.lastGoodCertificate(fmt.Errorf("cluster tls: reload node keypair: %w", err))
 	}
@@ -273,7 +319,7 @@ func (t *ClusterTLS) reload() (*tls.Certificate, error) {
 	}
 	t.ourPools.Store(pool, struct{}{})
 	t.certMu.Lock()
-	t.live.Store(&liveTLS{pool: pool, pem: caPEM, cas: cas, cert: &cert, mark: mark})
+	t.live.Store(&liveTLS{pool: pool, pem: caPEM, cas: cas, cert: &cert, pairSum: sum, mark: mark})
 	t.current.Store(&cert)
 	t.certMark = mark
 	t.certMu.Unlock()

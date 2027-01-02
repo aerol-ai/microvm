@@ -233,6 +233,9 @@ func loadClusterTLS(dir string) (*ClusterTLS, error) {
 	if dir == "" {
 		return nil, nil
 	}
+	// Stat before the read: the boot pass's mark (tls_reload.go).
+	bootMark, markErr := (&ClusterTLS{certPath: filepath.Join(dir, tlsNodeCertFile), keyPath: filepath.Join(dir, tlsNodeKeyFile),
+		caPath: filepath.Join(dir, tlsCAFile)}).filesMark()
 	caBytes, err := os.ReadFile(filepath.Join(dir, tlsCAFile))
 	if err != nil {
 		return nil, fmt.Errorf("cluster tls: read ca: %w", err)
@@ -243,7 +246,15 @@ func loadClusterTLS(dir string) (*ClusterTLS, error) {
 	}
 	certPath := filepath.Join(dir, tlsNodeCertFile)
 	keyPath := filepath.Join(dir, tlsNodeKeyFile)
-	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		return nil, fmt.Errorf("cluster tls: load node keypair: %w", err)
+	}
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("cluster tls: load node keypair: %w", err)
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("cluster tls: load node keypair: %w", err)
 	}
@@ -263,12 +274,14 @@ func loadClusterTLS(dir string) (*ClusterTLS, error) {
 	loaded.current.Store(&loaded.nodeCert)
 	loaded.ourPools.Store(pool, struct{}{})
 	// The boot read is the first pass: the next handshake reads the files
-	// again only if they changed since. ca.crt's CAs are parsed now so a
-	// later pass can compare; one that does not parse as CAs only stops
-	// reloads of ca.crt (the boot pool stays), as before this.
-	if mark, err := loaded.filesMark(); err == nil {
+	// again only if they changed since the stat taken before the read
+	// (bootMark), so a change during the read is never missed. ca.crt's
+	// CAs are parsed now so a later pass can compare; one that does not
+	// parse as CAs only stops reloads of ca.crt (the boot pool stays), as
+	// before this.
+	if markErr == nil {
 		if cas, err := parseCAs(caBytes); err == nil {
-			loaded.live.Store(&liveTLS{pool: pool, pem: caBytes, cas: cas, cert: &loaded.nodeCert, mark: mark})
+			loaded.live.Store(&liveTLS{pool: pool, pem: caBytes, cas: cas, cert: &loaded.nodeCert, pairSum: pairSum(certPEM, keyPEM), mark: bootMark})
 		} else {
 			loaded.caPath = ""
 		}

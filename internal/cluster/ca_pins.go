@@ -261,9 +261,10 @@ func (t *ClusterTLS) trustAnchors() []string {
 }
 
 // fileMark tells one version of the pins file from another. Not the
-// inode's whole stat, as the certificate's mark (tls.go) is: reading the
-// file moves its access time, so a refused file would be read, counted
-// and logged again. A Secret or ConfigMap update writes a new file, with a
+// inode's whole stat, which the certificate's mark held before #2797
+// (tls_reload.go tlsFileMark now leaves the access time out too): reading
+// the file moves its access time, so a refused file would be read,
+// counted and logged again. A Secret or ConfigMap update writes a new file, with a
 // new modification time.
 func fileMark(info os.FileInfo) string {
 	return fmt.Sprintf("%d:%d", info.ModTime().UnixNano(), info.Size())
