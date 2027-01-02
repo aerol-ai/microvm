@@ -738,11 +738,10 @@ func TestGatewaySettle(t *testing.T) {
 
 // The whole flow, in order, with a replacement that still runs the old
 // value (a webhook writes it back): mark, make, serve, settle, finish;
-// the cap then counts from when the replacement served; and once the cap
-// allows, the replacement, made after the mark, still differs, so the
-// roll is Stuck, with one Warning, and replaces nothing more (review of
-// #2824: the guard counted from the replacement's Serving, after its
-// birth, and never fired).
+// then the replacement, made after the mark, still differs, so the roll
+// is Stuck, with one Warning, and replaces nothing more (review of #2824:
+// the guard counted from the replacement's Serving, after its birth, and
+// never fired; the roll only waited the cap, then replaced again).
 func TestGatewayReplaceFullFlowEndsStuck(t *testing.T) {
 	ctx := context.Background()
 	c := testCluster()
@@ -808,15 +807,13 @@ func TestGatewayReplaceFullFlowEndsStuck(t *testing.T) {
 	if err := g.cl.Delete(ctx, &gone); err != nil {
 		t.Fatal(err)
 	}
-	// 72 h after the mark, but not after the replacement served: the cap
-	// still waits.
-	clock = markedAt.Add(72*time.Hour + 5*time.Minute)
-	g.syncGateways(t)
-	if st, msg := g.gatewayCond(t); st != "False/Waiting" || !strings.Contains(msg, "at most one replace") {
-		t.Fatalf("cap from the mark, not the serving: %s %q", st, msg)
+	// The cap counts from the serving; the loop guard from the mark.
+	if rec, err := g.r.gatewayRollRecord(ctx, g.c); err != nil || !rec.at.Equal(servedAt) || !rec.marked.Equal(markedAt) {
+		t.Fatalf("record %+v %v, want at %s, marked %s", rec, err, servedAt, markedAt)
 	}
-	// Past the cap: the replacement still differs, so Stuck.
-	clock = servedAt.Add(73 * time.Hour)
+	// The next passes: the replacement, made after the mark, still
+	// differs, so Stuck (before the cap is even read), with one Warning.
+	clock = servedAt.Add(2 * time.Minute)
 	g.events()
 	for range 3 {
 		g.syncGateways(t)
