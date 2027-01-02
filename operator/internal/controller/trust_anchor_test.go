@@ -142,6 +142,18 @@ func TestCellTakesTheCustomersRenewedRoot(t *testing.T) {
 			if hasEvent(subCAEvents(r), "TrustAnchorMoved") {
 				t.Fatal("a restored record was told again")
 			}
+			// The operator restarts: a fresh reconciler has no memory of
+			// the events it sent. It restores the record from the Issuer
+			// Secret's annotation, and tells nothing either.
+			c.Status.TrustAnchor = nil
+			fresh := &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), API: api.factory, Now: time.Now}
+			fresh.reconcileSubCARenewal(ctx, c, api)
+			if got := c.Status.TrustAnchor; got == nil || got.SHA256 != moved.SHA256 || got.Source != moved.Source {
+				t.Fatalf("status after a restart = %+v; want the install's record", got)
+			}
+			if evs := subCAEvents(fresh); hasEvent(evs, "TrustAnchorMoved") {
+				t.Fatalf("a restart told the move again: %v", evs)
+			}
 		})
 	}
 }
