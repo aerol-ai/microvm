@@ -538,7 +538,7 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 		return usage("--key-store must be vault, openbao or awskms")
 	}
 	if identityFile != "" {
-		if o.identityFile, o.identitySummary, err = k8sReadIdentityFile(identityFile); err != nil {
+		if o.identityFile, o.identityCheck, err = k8sReadIdentityFile(identityFile); err != nil {
 			return usage("--identity-file: %v", err)
 		}
 	}

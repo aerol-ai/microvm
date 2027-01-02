@@ -147,9 +147,9 @@ type k8sInstallOptions struct {
 
 	// identityFile is --identity-file, checked (k8sCheckIdentityFile):
 	// the issuers people sign in with and their role bindings. It goes in
-	// the chart values; identitySummary says what it holds.
-	identityFile    []byte
-	identitySummary string
+	// the chart values; identityCheck says what it holds.
+	identityFile  []byte
+	identityCheck k8sIdentityCheck
 
 	domain, acmeDNSHost string
 	gatewayService      string // "" keeps what the values say

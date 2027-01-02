@@ -1,15 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"strings"
-
-	"gopkg.in/yaml.v3"
 
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
@@ -22,8 +19,10 @@ import (
 // has a token already, never for the admin token. So a cell with no
 // identity file has nobody who can sign in, and no way to make its first
 // API token. The install takes the file (--identity-file) or finds it in
-// your values, checks it the way sandboxd would refuse it, and warns when
-// there is none; k8s verify says the same of a running cell.
+// your values, and checks it with a copy of sandboxd's own rules
+// (k8sParseIdentityFile, held to the server's parser by
+// TestK8sIdentityFileMatchesTheServerParser), plus an admin binding. It
+// warns when there is none; k8s verify says the same of a running cell.
 
 // k8sNoSignIn is what a cell with no identity file lacks.
 const k8sNoSignIn = "nobody can sign in to this cell: it has no identity provider to sign in with, and no gateway will make its first API token (a gateway makes tokens only for someone who signed in, or who has a token already)"
@@ -44,59 +43,47 @@ const k8sNoIdentityWarning = k8sNoSignIn + ". Give it an identity file: aerolvm 
 // k8sRuleIdentity is verify's rule for a remote cell's sign-in.
 const k8sRuleIdentity = "a remote cell's gateways have an identity file, so people can sign in"
 
-// k8sIdentityIssuersDoc is the part of the identity file the install checks
-// beyond what parseIdentityFile reads: each issuer's URL.
-type k8sIdentityIssuersDoc struct {
-	Issuers []struct {
-		Name string `yaml:"name"`
-		URL  string `yaml:"url"`
-	} `yaml:"issuers"`
+// k8sNoCLIClientWarning is what the install says of a file with no issuer
+// that has a CLI client: sandboxd loads it, but `aerolvm login` offers a
+// sign-in only for an issuer with clients.cli (sso.go, cliIssuers).
+const k8sNoCLIClientWarning = "no issuer in the identity file has a CLI client (clients.cli), so aerolvm login offers no sign-in: add your identity provider's client id for the CLI under the issuer's clients, and to its audiences"
+
+// k8sIdentityCheck is what the install says of an identity file it
+// checked: a one-line summary, and a warning when it loads but leaves
+// sign-in short.
+type k8sIdentityCheck struct {
+	summary string
+	warning string
 }
 
-// k8sCheckIdentityFile checks an identity file for a remote cell: what
-// sandboxd refuses about its format, bindings and issuer URLs, plus the
-// two things a cell needs to be used at all: an issuer to sign in with,
-// and an admin to make the first API token. It returns a one-line summary.
-func k8sCheckIdentityFile(raw []byte) (string, error) {
-	file, err := parseIdentityFile(raw)
+// k8sCheckIdentityFile checks an identity file for a remote cell: every
+// rule sandboxd loads it by (k8sParseIdentityFile), plus the one thing a
+// cell needs to be used at all, an admin to make the first API token. A
+// file whose issuers have no CLI client gets a warning, not a refusal:
+// its people can still sign in with a token from elsewhere
+// (aerolvm login --token-stdin).
+func k8sCheckIdentityFile(raw []byte) (k8sIdentityCheck, error) {
+	file, err := k8sParseIdentityFile(raw)
 	if err != nil {
-		return "", err
-	}
-	var doc k8sIdentityIssuersDoc
-	// parseIdentityFile decoded these same bytes, so this decode cannot
-	// fail; it only reads the issuers' URLs, which that one does not keep.
-	_ = yaml.NewDecoder(bytes.NewReader(raw)).Decode(&doc)
-	if len(doc.Issuers) == 0 {
-		return "", errors.New("no issuers: nobody could sign in")
-	}
-	names := map[string]bool{}
-	for i, iss := range doc.Issuers {
-		name := strings.TrimSpace(iss.Name)
-		if name == "" {
-			return "", fmt.Errorf("issuers[%d]: no name", i)
-		}
-		if err := k8sIssuerURL(iss.URL); err != nil {
-			return "", fmt.Errorf("issuer %s: url %w", name, err)
-		}
-		names[name] = true
+		return k8sIdentityCheck{}, err
 	}
 	admins := 0
-	for _, b := range file.Bindings {
-		if !names[b.Issuer] {
-			return "", fmt.Errorf("bindings[%d]: unknown issuer %q", b.Index-1, b.Issuer)
-		}
-		role := controlplane.Role(b.Role)
-		if role.RequiresFleet() && b.Team != controlplane.FleetTeam {
-			return "", fmt.Errorf("bindings[%d]: team: role %s is bound to every team; use team: * or leave it out", b.Index-1, b.Role)
-		}
-		if role == controlplane.RoleAdmin {
+	for _, b := range file.bindings {
+		if b.role == controlplane.RoleAdmin {
 			admins++
 		}
 	}
 	if admins == 0 {
-		return "", errors.New("no binding gives the admin role: nobody who signs in could make the cell's first API token")
+		return k8sIdentityCheck{}, errors.New("no binding gives the admin role: nobody who signs in could make the cell's first API token")
 	}
-	return fmt.Sprintf("%d issuer(s), %d binding(s), %d of them admin", len(doc.Issuers), len(file.Bindings), admins), nil
+	c := k8sIdentityCheck{summary: fmt.Sprintf("%d issuer(s), %d binding(s), %d of them admin", len(file.issuers), len(file.bindings), admins),
+		warning: k8sNoCLIClientWarning}
+	for _, iss := range file.issuers {
+		if iss.cli != "" {
+			c.warning = ""
+		}
+	}
+	return c, nil
 }
 
 // k8sIssuerURL is sandboxd's rule for an issuer URL: https, a host, and no
@@ -113,21 +100,21 @@ func k8sIssuerURL(raw string) error {
 }
 
 // k8sReadIdentityFile reads --identity-file and checks it.
-func k8sReadIdentityFile(path string) ([]byte, string, error) {
+func k8sReadIdentityFile(path string) ([]byte, k8sIdentityCheck, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, "", err
+		return nil, k8sIdentityCheck{}, err
 	}
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, maxIdentityFileBytes+1))
 	if err != nil {
-		return nil, "", err
+		return nil, k8sIdentityCheck{}, err
 	}
-	summary, err := k8sCheckIdentityFile(raw)
+	check, err := k8sCheckIdentityFile(raw)
 	if err != nil {
-		return nil, "", fmt.Errorf("%s: %w", path, err)
+		return nil, k8sIdentityCheck{}, fmt.Errorf("%s: %w", path, err)
 	}
-	return raw, summary, nil
+	return raw, check, nil
 }
 
 // planIdentity decides where the cell's identity file comes from: the
@@ -141,13 +128,19 @@ func (i *k8sInstaller) planIdentity(cust map[string]any) error {
 	case len(i.o.identityFile) > 0 && (content != "" || existing != ""):
 		return errors.New("--identity-file and identity.file in your values both give the identity file: give it once")
 	case len(i.o.identityFile) > 0:
-		i.step("identity file (--identity-file): %s; it goes in the chart values (identity.file.content)", i.o.identitySummary)
+		i.step("identity file (--identity-file): %s; it goes in the chart values (identity.file.content)", i.o.identityCheck.summary)
+		if w := i.o.identityCheck.warning; w != "" {
+			i.step("warning: %s", w)
+		}
 	case content != "":
-		summary, err := k8sCheckIdentityFile([]byte(content))
+		check, err := k8sCheckIdentityFile([]byte(content))
 		if err != nil {
 			return fmt.Errorf("identity.file.content in your values: %w", err)
 		}
-		i.step("identity file (identity.file.content in your values): %s", summary)
+		i.step("identity file (identity.file.content in your values): %s", check.summary)
+		if check.warning != "" {
+			i.step("warning: %s", check.warning)
+		}
 	case existing != "":
 		i.step("identity file: ConfigMap %s, named in your values (identity.file.existingConfigMap); the install does not read it, so check that it names an issuer and an admin binding", existing)
 	default:
