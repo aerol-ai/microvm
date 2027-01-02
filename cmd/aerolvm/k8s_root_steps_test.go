@@ -182,6 +182,49 @@ func TestK8sRootRenewApprovesItsOwnRequest(t *testing.T) {
 	}
 }
 
+// The approver's own failures stop renew, with the command that approves
+// the request by hand where there is one: a list it cannot read or parse,
+// cert-manager's controller it cannot tell, an approval it cannot write.
+func TestK8sApproverStops(t *testing.T) {
+	dpKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki, _ := x509.MarshalPKIXPublicKey(&dpKey.PublicKey)
+	for _, tc := range []struct {
+		name, fail, list, want string
+		command                bool
+	}{
+		{"the list", "get certificaterequests", "", "listing the CertificateRequests in cert-manager, to approve", false},
+		{"a list that does not parse", "", "{", "listing the CertificateRequests in cert-manager", false},
+		{"cert-manager's controller", "get deployments", "", "renew cannot tell cert-manager's controller", true},
+		{"the approval", "patch certificaterequest", "", "approving it failed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newInstFake(t)
+			list := tc.list
+			if list == "" {
+				list = cmRequest(t, dpKey, nil)
+			}
+			f.set(crListGet, list)
+			f.set(cmDeployGet, `{"items":[]}`)
+			env := f.env()
+			inner := env.kubectl
+			env.kubectl = func(ctx context.Context, args ...string) ([]byte, error) {
+				if tc.fail != "" && strings.Contains(strings.Join(args, " "), tc.fail) {
+					return nil, errors.New("forbidden")
+				}
+				return inner(ctx, args...)
+			}
+			a := &k8sApprover{env: env, asked: &k8sAsked{ns: "cert-manager", name: k8sDataPlaneCA, rev: 4, ours: true, key: spki}, say: func(string, ...any) {}}
+			err := a.round(context.Background())
+			if err == nil || !strings.Contains(err.Error(), tc.want) || tc.command != strings.Contains(err.Error(), "cmctl approve -n cert-manager aerolvm-data-plane-ca-4") {
+				t.Fatalf("err %v; want %q, the command %v", err, tc.want, tc.command)
+			}
+		})
+	}
+}
+
 // k8sReissue writes the whole condition list, with one Issuing, True. An
 // Issuing False that cert-manager kept after a failed issuance is
 // replaced, not added to: the list is keyed by type, and the API server

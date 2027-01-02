@@ -504,7 +504,7 @@ func k8sRootResign(ctx context.Context, env k8sEnv, caNS string, old *x509.Certi
 		}
 	}()
 	if s.Metadata.ResourceVersion == "" {
-		return nil, fmt.Errorf("Secret %s/%s has no resourceVersion: not written", caNS, k8sRootSecret)
+		return nil, fmt.Errorf("the Secret %s/%s has no resourceVersion: not written", caNS, k8sRootSecret)
 	}
 	// Again on the copy the write is fenced on: the label may have gone
 	// since the first read.
@@ -513,17 +513,17 @@ func k8sRootResign(ctx context.Context, env k8sEnv, caNS string, old *x509.Certi
 	}
 	held, err := k8sPEMCerts(s.Data["tls.crt"])
 	if err != nil || len(held) == 0 || !held[0].Equal(old) {
-		return nil, fmt.Errorf("Secret %s/%s changed while it was read: nothing was written; run renew again", caNS, k8sRootSecret)
+		return nil, fmt.Errorf("the Secret %s/%s changed while it was read: nothing was written; run renew again", caNS, k8sRootSecret)
 	}
 	keyPEM := s.Data["tls.key"]
 	block, _ := pem.Decode(keyPEM)
 	if block == nil {
-		return nil, fmt.Errorf("Secret %s/%s, tls.key: not a PEM key", caNS, k8sRootSecret)
+		return nil, fmt.Errorf("the Secret %s/%s, tls.key: not a PEM key", caNS, k8sRootSecret)
 	}
 	defer k8sWipe(block.Bytes)
 	key, err := k8sParseECKey(block.Bytes)
 	if err != nil {
-		return nil, fmt.Errorf("Secret %s/%s, tls.key: %v", caNS, k8sRootSecret, err)
+		return nil, fmt.Errorf("the Secret %s/%s, tls.key: %v", caNS, k8sRootSecret, err)
 	}
 	var fresh *x509.Certificate
 	der, err := k8sRootRenewal(old, key, now)
@@ -553,7 +553,7 @@ func k8sRootResign(ctx context.Context, env k8sEnv, caNS string, old *x509.Certi
 	if _, err := env.kubectlIn(ctx, next, "replace", "-f", "-"); err != nil {
 		reason := k8sScrub(k8sKubectlReason(err), keyPEM, block.Bytes, doc, next)
 		if reason == k8sFailConflict {
-			return nil, fmt.Errorf("Secret %s/%s changed since it was read: nothing was written; run renew again", caNS, k8sRootSecret)
+			return nil, fmt.Errorf("the Secret %s/%s changed since it was read: nothing was written; run renew again", caNS, k8sRootSecret)
 		}
 		return nil, fmt.Errorf("writing Secret %s/%s: %s", caNS, k8sRootSecret, reason)
 	}
