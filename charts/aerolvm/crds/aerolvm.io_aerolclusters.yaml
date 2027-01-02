@@ -343,6 +343,8 @@ spec:
                       MaxReplicas caps the gateways. The operator refuses a cap below
                       minReplicas or below one per zone. Zero: no cap.
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   minReplicas:
                     description: |-
@@ -350,6 +352,7 @@ spec:
                       zone. Lowering it retires the surplus. 0 only with
                       orchestrator.controlOnly.
                     format: int32
+                    maximum: 2147483647
                     minimum: 0
                     type: integer
                   nodeSelector:
@@ -357,8 +360,12 @@ spec:
                       type: string
                     type: object
                   resources:
-                    description: ResourceRequirements describes the compute resource
-                      requirements.
+                    description: |-
+                      Resources' quantities have only the pattern, which takes a decimal
+                      exponent (1e1.5) that resource.ParseQuantity refuses (#2833). The
+                      rule parses the keys the operator's pods use, by name: a rule over
+                      every key of maps with no size bound would cost more than the API
+                      server allows.
                     properties:
                       claims:
                         description: |-
@@ -416,6 +423,13 @@ spec:
                           More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                         type: object
                     type: object
+                    x-kubernetes-validations:
+                    - message: limits and requests of cpu, memory and ephemeral-storage
+                        are quantities, such as 500m or 2Gi
+                      rule: (!has(self.limits) || ['cpu', 'memory', 'ephemeral-storage'].all(k,
+                        !(k in self.limits) || isQuantity(string(self.limits[k]))))
+                        && (!has(self.requests) || ['cpu', 'memory', 'ephemeral-storage'].all(k,
+                        !(k in self.requests) || isQuantity(string(self.requests[k]))))
                   service:
                     description: Service is the gateways' own load balancer. Ignored
                       with GatewayRef.
@@ -769,6 +783,7 @@ spec:
                               included. A create past it gets 429 with the code
                               cell_sandbox_limit.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                           maxWorkers:
@@ -776,6 +791,7 @@ spec:
                               MaxWorkers is the most worker nodes the cell admits. A worker that
                               joins past it is refused with the reason worker_limit.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                         required:
@@ -1199,8 +1215,15 @@ spec:
                         - type: integer
                         - type: string
                         default: 20Gi
+                        description: |-
+                          A quantity's pattern takes a decimal exponent (1e1.5) that
+                          resource.ParseQuantity refuses: stored, it would fail the operator's
+                          read of every AerolCluster in its scope (#2833). The rule parses it.
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
+                        x-kubernetes-validations:
+                        - message: a quantity, such as 20Gi
+                          rule: isQuantity(string(self))
                       storageClassName:
                         type: string
                     required:
@@ -1211,8 +1234,7 @@ spec:
                       type: string
                     type: object
                   resources:
-                    description: ResourceRequirements describes the compute resource
-                      requirements.
+                    description: 'The CEL rule: see GatewaySpec.Resources.'
                     properties:
                       claims:
                         description: |-
@@ -1270,6 +1292,13 @@ spec:
                           More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                         type: object
                     type: object
+                    x-kubernetes-validations:
+                    - message: limits and requests of cpu, memory and ephemeral-storage
+                        are quantities, such as 500m or 2Gi
+                      rule: (!has(self.limits) || ['cpu', 'memory', 'ephemeral-storage'].all(k,
+                        !(k in self.limits) || isQuantity(string(self.limits[k]))))
+                        && (!has(self.requests) || ['cpu', 'memory', 'ephemeral-storage'].all(k,
+                        !(k in self.requests) || isQuantity(string(self.requests[k]))))
                   restoreFrom:
                     description: |-
                       RestoreFrom starts this new cell from a backup of its server 0, as
@@ -1322,7 +1351,12 @@ spec:
                           a volume source's is about 150 KB, which would take the CRD past what
                           a client-side `kubectl apply` stores (256 KB). The API server checks
                           it when the operator makes the restore pod, and the operator checks
-                          that it names one source (refuseRestore).
+                          that it names one source (refuseRestore). With no schema, the API
+                          server stores any object here, so the Go type keeps it as raw JSON
+                          and reads it as a volume source only for the restore (VolumeSource):
+                          a value that is not one (defaultMode: "0644", a string) refuses
+                          that restore, instead of failing the operator's read of every
+                          AerolCluster in its scope (#2833).
                         type: object
                         x-kubernetes-preserve-unknown-fields: true
                     required:
@@ -1349,8 +1383,15 @@ spec:
                         - type: integer
                         - type: string
                         default: 20Gi
+                        description: |-
+                          A quantity's pattern takes a decimal exponent (1e1.5) that
+                          resource.ParseQuantity refuses: stored, it would fail the operator's
+                          read of every AerolCluster in its scope (#2833). The rule parses it.
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
+                        x-kubernetes-validations:
+                        - message: a quantity, such as 20Gi
+                          rule: isQuantity(string(self))
                       storageClassName:
                         type: string
                     required:
@@ -1447,6 +1488,11 @@ spec:
                         can run short of CPU at 500m (docs: kubernetes/node-pools). At least
                         100m. Ignored in pod mode, which has no sandbox share to give up.
                         Empty: the chart's value.
+                        No isQuantity rule, unlike StorageSpec.Size: checked once per pool
+                        (workerPools has no length limit) on a value with no length limit
+                        (controller-gen takes no maxLength on a quantity), its cost is over
+                        the API server's budget. The operator's tolerant read (#2833) holds
+                        a bad one to its cell.
                       pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                       x-kubernetes-int-or-string: true
                     decommission:
@@ -1516,14 +1562,17 @@ spec:
                             At most memoryGiB x 1024. Empty: worked out from cpu and memoryGiB to
                             fit any EKS m, c or r machine of that size (workerPodSize).
                           format: int32
+                          maximum: 2147483647
                           minimum: 1025
                           type: integer
                         cpu:
                           format: int32
+                          maximum: 2147483647
                           minimum: 1
                           type: integer
                         memoryGiB:
                           format: int32
+                          maximum: 2147483647
                           minimum: 1
                           type: integer
                       required:
@@ -1548,11 +1597,13 @@ spec:
                         rule: duration(self) >= duration('0s')
                     maxWorkers:
                       format: int32
+                      maximum: 2147483647
                       minimum: 0
                       type: integer
                     minWorkers:
                       description: MinWorkers is the floor, spread across the zones.
                       format: int32
+                      maximum: 2147483647
                       minimum: 0
                       type: integer
                     name:
@@ -1998,11 +2049,15 @@ spec:
                         type: string
                       podsTotal:
                         format: int32
+                        maximum: 2147483647
+                        minimum: -2147483648
                         type: integer
                       podsUpdated:
                         description: PodsUpdated of PodsTotal gateways and workers
                           run on the new file.
                         format: int32
+                        maximum: 2147483647
+                        minimum: -2147483648
                         type: integer
                       sourceResourceVersion:
                         description: |-
@@ -2058,9 +2113,13 @@ spec:
                 properties:
                   desired:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   ready:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                 required:
                 - desired
@@ -2390,6 +2449,8 @@ spec:
                     description: Attempts is how many retries the operator has sent
                       for it.
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   nextTry:
                     description: |-
@@ -2418,9 +2479,13 @@ spec:
                 properties:
                   desired:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   ready:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                 required:
                 - desired
@@ -2435,9 +2500,13 @@ spec:
                 properties:
                   desired:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   ready:
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                 required:
                 - desired
