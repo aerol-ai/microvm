@@ -570,8 +570,34 @@ func (r *ClusterReconciler) writeStatusCheckingJoin(ctx context.Context, c *v1.A
 	sent := c.Status.JoinProxyHeaderRequiredAt != nil
 	had := meta.FindStatusCondition(c.Status.Conditions, CondJoinProxyTargetStored)
 	meta.RemoveStatusCondition(&c.Status.Conditions, CondJoinProxyTargetStored)
+	// status.trustAnchor (#2797, trust_anchor.go) the same way: a CRD older
+	// than the operator drops it, and the record of the root's move is then
+	// in its event only. Said, not silent. Only a write that sends the
+	// record settles the condition: the passes after a dropped one read no
+	// record back and send none, and the record is still missing then.
+	// status.anchorNotAfter goes with it, under the same condition.
+	recordSent, endSent := c.Status.TrustAnchor != nil, c.Status.AnchorNotAfter != nil
+	anchorSent := recordSent || endSent
+	anchorHad := meta.FindStatusCondition(c.Status.Conditions, CondTrustAnchorStored)
+	if anchorSent {
+		meta.RemoveStatusCondition(&c.Status.Conditions, CondTrustAnchorStored)
+	}
 	if err := r.Status().Update(ctx, c); err != nil {
 		return res, err
+	}
+	recordDropped, endDropped := recordSent && c.Status.TrustAnchor == nil, endSent && c.Status.AnchorNotAfter == nil
+	if recordDropped || endDropped {
+		words := trustAnchorDroppedWords(recordDropped, endDropped)
+		if anchorHad == nil {
+			r.event(c, corev1.EventTypeWarning, "TrustAnchorDropped", words)
+		}
+		r.setCondition(c, CondTrustAnchorStored, metav1.ConditionFalse, "FieldDropped", words)
+		// The pass's own resync, not a faster one: writing again soon
+		// stores nothing more until the CRDs are brought up, and the
+		// record is put back from the Issuer Secret at every pass.
+		if !sent || c.Status.JoinProxyHeaderRequiredAt != nil {
+			return res, r.Status().Update(ctx, c)
+		}
 	}
 	if !sent || c.Status.JoinProxyHeaderRequiredAt != nil {
 		return res, nil

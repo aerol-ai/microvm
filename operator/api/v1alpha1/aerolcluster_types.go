@@ -641,8 +641,42 @@ type AerolClusterStatus struct {
 	// Backup is what the backup schedule (spec.backup) last did.
 	// +optional
 	Backup *BackupStatus `json:"backup,omitempty"`
+	// TrustAnchor is the last move of the cell's root certificate to a copy
+	// renewed on the same key (#2797): a record of a change of trust, on
+	// whose word. Unset until one moves.
+	// +optional
+	TrustAnchor *TrustAnchorStatus `json:"trustAnchor,omitempty"`
+	// AnchorNotAfter is when the copy of the customer's root that this
+	// control-only cell's CA issuer holds (its ca.crt) runs out (#2797).
+	// The operator writes it only when it changes. A fleet that runs many
+	// cells with the chart's monitoring off reads it from the AerolCluster
+	// list instead of scraping each operator.
+	// +optional
+	AnchorNotAfter *metav1.Time `json:"anchorNotAfter,omitempty"`
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// TrustAnchorStatus is one move of the root certificate the cell trusts to
+// a renewed copy on the same key.
+type TrustAnchorStatus struct {
+	// NotAfter is when the copy now in use ends.
+	NotAfter metav1.Time `json:"notAfter"`
+	// PreviousNotAfter is when the copy it replaced ended.
+	// +optional
+	PreviousNotAfter *metav1.Time `json:"previousNotAfter,omitempty"`
+	// SHA256 is the hex SHA-256 of the copy now in use (its DER).
+	SHA256 string `json:"sha256"`
+	// Key is the root's key hash (sha256:<hex> of its public key): the
+	// cell's id, the same before and after.
+	Key string `json:"key"`
+	// MovedAt is when this operator moved it.
+	MovedAt metav1.Time `json:"movedAt"`
+	// Source says on whose word: renewal/<ID> (the customer's root on a
+	// sub-CA renewal), person: Secret <name> rv <resourceVersion>, manager
+	// <field manager> (the anchor.pem path), chain-secret or node-secret
+	// <name> (the customer's own side).
+	Source string `json:"source"`
 }
 
 // The phases of a restore (RestoreStatus.Phase). Each is written before

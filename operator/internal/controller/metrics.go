@@ -91,6 +91,13 @@ var (
 		Name: "aerolvm_sub_ca_not_after_seconds",
 		Help: "When the orchestrator sub-CA runs out, in Unix seconds: on the cell, the certificate its CA issuer signs with; on the customer's side, the one the open renewal replaces, or the new one once installed (ER20).",
 	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	// The copy of the customer's root the cell trusts (#2797), labelled
+	// like the sub-CA's: Aerol's side alerts on it for every cell, two
+	// years ahead, so the customer renews its root in time.
+	cellAnchorNotAfter = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_cell_anchor_not_after_seconds",
+		Help: "When the copy of the customer's root the cell's CA issuer holds runs out, in Unix seconds (#2797): every server trusts that copy.",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
 	// The remote cell's enrollment credential (credential_renewal.go,
 	// #2300), labelled like the sub-CA's. The two give its life: the
 	// operator renews it at 2/3, a warning fires at 1/3 left, and a page
@@ -166,6 +173,6 @@ var (
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
-		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, edgeACMEDNSChallengeHeld, subCANotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries,
+		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, edgeACMEDNSChallengeHeld, subCANotAfter, cellAnchorNotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries,
 		secretReadsPastCache, cellsWithoutOperator, cellLimitsGeneration, backupLastSuccess, backupSince, backupLastRunFailed, backupNotSupported)
 }

@@ -1590,6 +1590,15 @@ spec:
           status:
             description: AerolClusterStatus is what the operator saw last.
             properties:
+              anchorNotAfter:
+                description: |-
+                  AnchorNotAfter is when the copy of the customer's root that this
+                  control-only cell's CA issuer holds (its ca.crt) runs out (#2797).
+                  The operator writes it only when it changes. A fleet that runs many
+                  cells with the chart's monitoring off reads it from the AerolCluster
+                  list instead of scraping each operator.
+                format: date-time
+                type: string
               backup:
                 description: Backup is what the backup schedule (spec.backup) last
                   did.
@@ -2307,6 +2316,47 @@ spec:
                 required:
                 - desired
                 - ready
+                type: object
+              trustAnchor:
+                description: |-
+                  TrustAnchor is the last move of the cell's root certificate to a copy
+                  renewed on the same key (#2797): a record of a change of trust, on
+                  whose word. Unset until one moves.
+                properties:
+                  key:
+                    description: |-
+                      Key is the root's key hash (sha256:<hex> of its public key): the
+                      cell's id, the same before and after.
+                    type: string
+                  movedAt:
+                    description: MovedAt is when this operator moved it.
+                    format: date-time
+                    type: string
+                  notAfter:
+                    description: NotAfter is when the copy now in use ends.
+                    format: date-time
+                    type: string
+                  previousNotAfter:
+                    description: PreviousNotAfter is when the copy it replaced ended.
+                    format: date-time
+                    type: string
+                  sha256:
+                    description: SHA256 is the hex SHA-256 of the copy now in use
+                      (its DER).
+                    type: string
+                  source:
+                    description: |-
+                      Source says on whose word: renewal/<ID> (the customer's root on a
+                      sub-CA renewal), person: Secret <name> rv <resourceVersion>, manager
+                      <field manager> (the anchor.pem path), chain-secret or node-secret
+                      <name> (the customer's own side).
+                    type: string
+                required:
+                - key
+                - movedAt
+                - notAfter
+                - sha256
+                - source
                 type: object
               version:
                 description: Version is the version every node runs, once they all

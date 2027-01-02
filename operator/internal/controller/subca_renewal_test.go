@@ -280,6 +280,13 @@ func TestCellRenewsItsSubCA(t *testing.T) {
 
 	issued := p.renew(nil)
 	api.subCA.Certificate = certPEM(issued)
+	// Near its end, the cell reads the renewal at most every
+	// subCAReadNear: a pass within it still sees it pending.
+	r.reconcileSubCARenewal(ctx, c, api)
+	if api.subCA.State() != subcawire.StateSigned {
+		t.Fatal("installed before the cell read the renewal again")
+	}
+	dropSubCAFetch(r)
 	r.reconcileSubCARenewal(ctx, c, api)
 	s := readSecret(t, cl, subCASecretName)
 	chain, err := subcawire.ParseChain(string(s.Data[corev1.TLSCertKey]))
@@ -693,7 +700,7 @@ func TestSubCAMemoryGoesWithTheCluster(t *testing.T) {
 	r.subCAMu.Lock()
 	r.subCAMemoryLocked(c).reissued = map[string]time.Time{"gone": r.now().Add(-subCAReissue), "recent": r.now().Add(-time.Minute)}
 	r.subCAMu.Unlock()
-	r.reissueNodeCerts(ctx, c, p.sub)
+	r.reissueNodeCerts(ctx, c, p.sub, nil)
 	r.subCAMu.Lock()
 	left := r.subCAMemoryLocked(c).reissued
 	r.subCAMu.Unlock()
@@ -810,7 +817,7 @@ func TestReissueFailures(t *testing.T) {
 	r := &ClusterReconciler{Client: newFakeClientWith(t, interceptor.Funcs{
 		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return listErr },
 	}), Recorder: record.NewFakeRecorder(10), Now: time.Now}
-	r.reissueNodeCerts(ctx, c, issued)
+	r.reissueNodeCerts(ctx, c, issued, nil)
 	// The same list refused: no date for the gauge, and the customer's
 	// side signs nothing, with no root to check against.
 	if _, ok := r.nodeSubCAEnds(ctx, c); ok {
@@ -827,7 +834,7 @@ func TestReissueFailures(t *testing.T) {
 		},
 	}, nodeCertSecret(t, "prod-server-0", p.sub, p.subKey), nodeCertObject("prod-server-0"))
 	r = &ClusterReconciler{Client: cl, Recorder: record.NewFakeRecorder(10), Now: time.Now}
-	r.reissueNodeCerts(ctx, c, issued)
+	r.reissueNodeCerts(ctx, c, issued, nil)
 	if len(subCAEvents(r)) != 0 || reissuedCount(r) != 0 {
 		t.Fatal("a refused status update counted as asked")
 	}
@@ -1544,6 +1551,7 @@ func TestSubCATwoYearsInARow(t *testing.T) {
 				if api.subCA.State() != subcawire.StateSigned {
 					t.Fatalf("year %d: not signed: %v", year, subCAEvents(custR))
 				}
+				dropSubCAFetch(cellR) // subCAReadNear has passed
 				cellR.reconcileSubCARenewal(ctx, cell, api)
 				chain, err := subcawire.ParseChain(string(readSecret(t, cellCl, subCASecretName).Data[corev1.TLSCertKey]))
 				if err != nil || !chain[0].Equal(signed) || api.subCA.State() != subcawire.StateInstalled {
