@@ -1382,8 +1382,8 @@ spec:
                             window are at most 14m: a managed node group gives up evicting after
                             15 minutes.
                           maxLength: 64
-                          minLength: 2
-                          pattern: ^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$
+                          minLength: 1
+                          pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
                           type: string
                           x-kubernetes-validations:
                           - message: 'a Go duration that fits: hours, minutes, seconds,
@@ -1395,8 +1395,8 @@ spec:
                             DrainWindow is the time sandboxes get to end by themselves before
                             the moves start. Default 15m (5m on eks-managed pools, §10.6).
                           maxLength: 64
-                          minLength: 2
-                          pattern: ^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$
+                          minLength: 1
+                          pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
                           type: string
                           x-kubernetes-validations:
                           - message: 'a Go duration that fits: hours, minutes, seconds,
@@ -1460,8 +1460,8 @@ spec:
                         (§10.6), so this is how their machines still get patched. Empty:
                         never. A Go duration, such as 720h: hours, minutes or seconds, no d.
                       maxLength: 64
-                      minLength: 2
-                      pattern: ^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$
+                      minLength: 1
+                      pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
                       type: string
                       x-kubernetes-validations:
                       - message: 'a Go duration that fits: hours, minutes, seconds,
@@ -2100,8 +2100,8 @@ spec:
                             window are at most 14m: a managed node group gives up evicting after
                             15 minutes.
                           maxLength: 64
-                          minLength: 2
-                          pattern: ^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$
+                          minLength: 1
+                          pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
                           type: string
                           x-kubernetes-validations:
                           - message: 'a Go duration that fits: hours, minutes, seconds,
@@ -2113,8 +2113,8 @@ spec:
                             DrainWindow is the time sandboxes get to end by themselves before
                             the moves start. Default 15m (5m on eks-managed pools, §10.6).
                           maxLength: 64
-                          minLength: 2
-                          pattern: ^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$
+                          minLength: 1
+                          pattern: ^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$
                           type: string
                           x-kubernetes-validations:
                           - message: 'a Go duration that fits: hours, minutes, seconds,
