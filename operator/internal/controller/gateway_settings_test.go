@@ -552,3 +552,71 @@ func TestGatewaySettingsSmallPaths(t *testing.T) {
 		t.Fatalf("record rewritten: %+v", again)
 	}
 }
+
+// gatewayFieldTable is every field each setting on list G compares,
+// written out, not read from the list (as serverFieldTable). The account
+// is in two settings: a change of it alone is drift on both.
+var gatewayFieldTable = map[string][]string{
+	"cluster.gateways.resources, edge.resources": {"res:requests.cpu", "res:requests.memory", "res:limits.cpu", "res:limits.memory",
+		"ctr:edge/requests.cpu", "ctr:edge/requests.memory", "ctr:edge/limits.cpu", "ctr:edge/limits.memory"},
+	"edge.enabled": {"env:SB_ENABLE_CADDY"},
+	"edge.domain, edge.exposeTCP, edge.existingTLSSecret": {"env:SB_DOMAIN", "env:SB_PUBLIC_HOST", "env:SB_INGRESS_ADVERTISE_HOST",
+		"env:SB_EXPOSE_TCP", "env:SB_TCP_PUBLIC_URL", "vol:edge-tls", "vol:edge-cert"},
+	"worker.extraEnv": {"extraEnv"},
+	"identity":        {"env:SB_IDENTITY_ENABLED", "env:SB_TOKEN_MAX_TTL", "env:SB_IDENTITY_FILE", "vol:identity-file"},
+	"cloudIdentity":   {"env:SB_IDENTITY_ISSUER_URL", "env:SB_IDENTITY_ISSUER_BUCKET", "env:SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN"},
+	"audit": {"env:SB_AUDIT_WITNESS_BACKEND", "env:SB_AUDIT_WITNESS_S3_BUCKET", "env:SB_AUDIT_WITNESS_S3_PREFIX", "env:SB_AUDIT_WITNESS_S3_REGION",
+		"env:SB_AUDIT_WITNESS_S3_ENDPOINT", "env:SB_AUDIT_WITNESS_S3_PATH_STYLE", "env:SB_AUDIT_EXPORT_BACKEND", "env:SB_AUDIT_EXPORT_S3_BUCKET",
+		"env:SB_AUDIT_EXPORT_S3_PREFIX", "env:SB_AUDIT_EXPORT_S3_REGION", "env:SB_AUDIT_EXPORT_S3_ENDPOINT", "env:SB_AUDIT_EXPORT_S3_PATH_STYLE",
+		"env:SB_SECRET_AUDIT_EXPORT_URL", "env:SB_SECRET_AUDIT_EXPORT_BEARER_TOKEN", "env:AWS_ACCESS_KEY_ID", "env:AWS_SECRET_ACCESS_KEY",
+		"env:AWS_CA_BUNDLE", "env:SB_MOVE_CARRIES_AUDIT_RECORDS", "vol:aws-ca", "sa"},
+	"cluster.agentSandboxAPI":                    {"env:SB_AGENT_SANDBOX_API", "env:SB_AGENT_SANDBOX_API_NAMESPACES", "vol:agent-sandbox-tls", "sa"},
+	"cluster.orchestrator.remote.proxy":          {"env:HTTPS_PROXY", "env:NO_PROXY"},
+	"cluster.orchestrator.remote.gatewayRootPin": {"env:SB_GATEWAY_ROOT_FILE", "vol:gateway-root"},
+	"worker.defaultRuntime":                      {"env:SB_CONTAINER_RUNTIME"},
+}
+
+// Every field of every setting on list G counts: each one in the table,
+// changed alone, is drift on exactly the settings the table lists it in;
+// and every field the list names has its row.
+func TestGatewaySettingsEveryFieldCounts(t *testing.T) {
+	base, err := ParsePodTemplate(gatewayTemplates(t).Data[TemplateGateway])
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := gatewayNode("prod-gateway-a", v1.StateServing, gatewayBorn)
+	if len(gatewayFieldTable) != len(gatewayChartSettings) {
+		t.Fatalf("the table has %d settings, the list %d", len(gatewayFieldTable), len(gatewayChartSettings))
+	}
+	for _, s := range gatewayChartSettings {
+		fields, ok := gatewayFieldTable[s.values]
+		if !ok {
+			t.Fatalf("%s: no row in the table", s.values)
+		}
+		for _, f := range listFields(s) {
+			if !slices.Contains(fields, f) {
+				t.Errorf("%s: the list compares %s, which the table does not name", s.values, f)
+			}
+		}
+		for _, f := range fields {
+			var want []string
+			for _, o := range gatewayChartSettings {
+				if slices.Contains(gatewayFieldTable[o.values], f) {
+					want = append(want, o.values)
+				}
+			}
+			made, now := base.DeepCopy(), base.DeepCopy()
+			c0, c1 := testCluster(), testCluster()
+			setField(t, f, made, &c0.Spec.Gateways.Resources, 1)
+			setField(t, f, now, &c1.Spec.Gateways.Resources, 2)
+			pod, err := Stamp(*made, StampInput{Cluster: c0, Node: n, Namespace: testNS, Version: c0.Spec.Version, JoinURL: testJoinURL, JoinCA: testJoinCA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, why := (&roleChart{role: TemplateGateway, tpl: *now, ok: true}).drift(c1, n, pod, false)
+			if why != "" || !slices.Equal(d.settings, want) {
+				t.Errorf("%s, %s changed alone: drift %v %q, want %v", s.values, f, d.settings, why, want)
+			}
+		}
+	}
+}

@@ -825,6 +825,9 @@ func listFields(s chartSetting) []string {
 	if s.resources {
 		out = append(out, "res:requests.cpu", "res:requests.memory", "res:limits.cpu", "res:limits.memory")
 	}
+	for _, name := range s.containers {
+		out = append(out, "ctr:"+name+"/requests.cpu", "ctr:"+name+"/requests.memory", "ctr:"+name+"/limits.cpu", "ctr:"+name+"/limits.memory")
+	}
 	if s.extraEnv {
 		out = append(out, "extraEnv")
 	}
@@ -847,6 +850,13 @@ func setField(t *testing.T, field string, tpl *corev1.PodTemplateSpec, res *core
 			ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: fmt.Sprint("cm-", v)}}}})
 	case "sa":
 		tpl.Spec.ServiceAccountName = fmt.Sprint("account-", v)
+	case "ctr":
+		container, rest, _ := strings.Cut(name, "/")
+		i := containerIndex(tpl.Spec.Containers, container)
+		if i < 0 {
+			t.Fatalf("field %q: no container %s", field, container)
+		}
+		setField(t, "res:"+rest, tpl, &tpl.Spec.Containers[i].Resources, v)
 	case "res":
 		which, rname, _ := strings.Cut(name, ".")
 		list := &res.Requests
@@ -895,9 +905,9 @@ func TestChartSettingsEveryFieldCounts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			settings, _, why := (&serverChart{tpl: *now, ok: true}).drift(c1, n, pod, false)
-			if why != "" || !slices.Equal(settings, []string{s.values}) {
-				t.Errorf("%s, %s changed alone: drift %v %q", s.values, f, settings, why)
+			d, why := (&roleChart{tpl: *now, ok: true}).drift(c1, n, pod, false)
+			if why != "" || !slices.Equal(d.settings, []string{s.values}) {
+				t.Errorf("%s, %s changed alone: drift %v %q", s.values, f, d.settings, why)
 			}
 		}
 	}
@@ -925,8 +935,8 @@ func TestChartSettingsOperatorSetKeyFromAnOldSpec(t *testing.T) {
 	if podEnv(pod, []string{envLinkEndpoints})[envLinkEndpoints] != "link-a.cell-1.example:443" {
 		t.Fatalf("the pod was not made with the old spec's value: %v", podEnv(pod, []string{envLinkEndpoints}))
 	}
-	settings, _, why := (&serverChart{tpl: tpl, ok: true}).drift(now, server("prod-server-1", v1.StateServing), pod, false)
-	if why != "" || len(settings) != 0 {
-		t.Fatalf("an operator-set key read as the chart's: drift %v %q", settings, why)
+	d, why := (&roleChart{tpl: tpl, ok: true}).drift(now, server("prod-server-1", v1.StateServing), pod, false)
+	if why != "" || len(d.settings) != 0 {
+		t.Fatalf("an operator-set key read as the chart's: drift %v %q", d.settings, why)
 	}
 }
