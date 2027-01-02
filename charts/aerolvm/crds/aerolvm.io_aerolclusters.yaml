@@ -222,6 +222,17 @@ spec:
                     - report
                     - roll
                     type: string
+                  workers:
+                    description: |-
+                      Workers: report (empty too) only says which workers differ, in the
+                      WorkerPodsCurrent condition. roll also retires each such worker by
+                      a decommission (a drain window, then its sandboxes move), one per
+                      zone at a time and only while no zone is short of room, as
+                      maxMachineAge retires old machines.
+                    enum:
+                    - report
+                    - roll
+                    type: string
                 type: object
               edge:
                 description: Edge is the sandbox-link domain and its certificate (C25).

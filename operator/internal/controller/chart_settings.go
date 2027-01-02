@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"slices"
 	"sort"
 	"strconv"
@@ -79,6 +80,14 @@ type chartSetting struct {
 	// container there or not), not a value in it. It is reported, and no
 	// roll acts on it: such a pod changes on its next make.
 	structural bool
+	// cidrs: its env are lists of ranges the operator merges live cluster
+	// addresses into at make (setEgressRanges). A pod differs only when a
+	// range of the template's is in none of the pod's: a range taken out
+	// of the values, or an address merged in, is not drift.
+	cidrs bool
+	// unlessEnv: not compared on a pod that sets this variable (the deny
+	// floor file, which carries the template's floor live).
+	unlessEnv string
 	// account: the pod's service account.
 	account bool
 	// extraEnv: the keys in AnnotationExtraEnvKeys, the template's and
@@ -114,9 +123,14 @@ var serverChartSettings = []chartSetting{
 // missingNotes say plainly what a server runs when its pod has none of the
 // variable at all, for the Drift message. A pod made before the chart gave
 // servers the variable has none (TestOldServerPodsShowNoDrift).
-var missingNotes = map[string]string{
-	"SB_CONTAINER_RUNTIME": "SB_CONTAINER_RUNTIME missing: a create that names no runtime is placed with sandboxd's own default, whatever worker.defaultRuntime says",
+var missingNotes = map[string]map[string]string{
+	TemplateServer:  {"SB_CONTAINER_RUNTIME": runtimeMissing},
+	TemplateGateway: {"SB_CONTAINER_RUNTIME": runtimeMissing},
+	// The worker, which owns the sandbox, refuses or allows the expose.
+	TemplateWorker: {"SB_EXPOSE_TCP": "SB_EXPOSE_TCP missing: TCP exposure is on, whatever edge.exposeTCP says"},
 }
+
+const runtimeMissing = "SB_CONTAINER_RUNTIME missing: a create that names no runtime is placed with sandboxd's own default, whatever worker.defaultRuntime says"
 
 // roleChart is one pass's read of the chart's template for one role.
 type roleChart struct {
@@ -142,8 +156,11 @@ type roleChart struct {
 // ConfigMap is the one spec.podTemplatesDigest names.
 func (r *ClusterReconciler) readRoleChart(ctx context.Context, c *v1.AerolCluster, role string) *roleChart {
 	mode := c.Spec.ChartSettingsRoll.Servers
-	if role == TemplateGateway {
+	switch role {
+	case TemplateGateway:
 		mode = c.Spec.ChartSettingsRoll.Gateways
+	case TemplateWorker:
+		mode = c.Spec.ChartSettingsRoll.Workers
 	}
 	sc := &roleChart{role: role, roll: mode == v1.ChartSettingsRoll}
 	cm, name, err := r.podTemplates(ctx, c.Namespace)
@@ -176,21 +193,20 @@ func (sc *roleChart) template() string {
 
 // noun is the role's pods' word, one or many.
 func (sc *roleChart) noun(many bool) string {
-	switch {
-	case sc.template() == TemplateGateway && many:
-		return "gateways"
-	case sc.template() == TemplateGateway:
-		return "gateway"
-	case many:
-		return "servers"
+	word := sc.template()
+	if many {
+		word += "s"
 	}
-	return "server"
+	return word
 }
 
 // settings is the role's list.
 func (sc *roleChart) settings() []chartSetting {
-	if sc.template() == TemplateGateway {
+	switch sc.template() {
+	case TemplateGateway:
 		return gatewayChartSettings
+	case TemplateWorker:
+		return workerChartSettings
 	}
 	return serverChartSettings
 }
@@ -243,14 +259,27 @@ func (sc *roleChart) drift(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod,
 	if sc.template() == TemplateServer {
 		in.PVC, in.LogPVC = PVCName(n.Name), podClaim(pod, RaftLogVolume)
 	}
-	made, err := Stamp(*sc.tpl.DeepCopy(), in)
-	if err != nil {
-		return d, "a pod made now would not stamp: " + err.Error()
+	var made *corev1.Pod
+	if sc.template() == TemplateWorker {
+		// Stamp changes none of list W's fields on a worker
+		// (TestWorkerSettingsStampKeepsTheList), and stamping one per
+		// worker would read the cluster's addresses each time: the
+		// template's own fields are the want.
+		made = &corev1.Pod{Spec: *sc.tpl.Spec.DeepCopy()}
+	} else {
+		var err error
+		if made, err = Stamp(*sc.tpl.DeepCopy(), in); err != nil {
+			return d, "a pod made now would not stamp: " + err.Error()
+		}
 	}
 	keys := extraEnvKeys(sc.tpl.Annotations, pod.Annotations)
 	wantAll := map[string]string{}
+	notes := missingNotes[sc.template()]
 	for _, s := range sc.settings() {
 		if s.specOwnedOnControlOnly && controlOnly(c) {
+			continue
+		}
+		if s.unlessEnv != "" && agentEnvValue(&pod.Spec, s.unlessEnv) != "" {
 			continue
 		}
 		want, have := settingFields(s, &made.Spec, keys), settingFields(s, &pod.Spec, keys)
@@ -268,9 +297,15 @@ func (sc *roleChart) drift(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod,
 			if want[k] != "" {
 				wantAll[k] = want[k]
 			}
+			if s.cidrs && strings.HasPrefix(k, "env:") {
+				if !cidrsCovered(want[k], have[k]) {
+					differs = true
+				}
+				continue
+			}
 			if want[k] != have[k] {
 				differs = true
-				if note, ok := missingNotes[strings.TrimPrefix(k, "env:")]; ok && have[k] == "" {
+				if note, ok := notes[strings.TrimPrefix(k, "env:")]; ok && have[k] == "" {
 					d.notes = append(d.notes, note)
 				}
 			}
@@ -287,6 +322,39 @@ func (sc *roleChart) drift(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod,
 		sc.want = chartWant(wantAll)
 	}
 	return d, ""
+}
+
+// cidrsCovered reports whether every range in want (a comma list) lies in
+// a range of have: the operator merges and aggregates ranges at make, so a
+// template's range may sit inside a wider one. A range that does not parse
+// must be there as written.
+func cidrsCovered(want, have string) bool {
+	var haves []netip.Prefix
+	for _, s := range strings.Split(have, ",") {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil {
+			haves = append(haves, p.Masked())
+		}
+	}
+	for _, s := range strings.Split(want, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			if !slices.Contains(strings.Split(have, ","), s) {
+				return false
+			}
+			continue
+		}
+		p = p.Masked()
+		if !slices.ContainsFunc(haves, func(h netip.Prefix) bool {
+			return h.Addr().BitLen() == p.Addr().BitLen() && h.Bits() <= p.Bits() && h.Contains(p.Addr())
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 // ownedByOperator reports a field Stamp sets over the template's value:

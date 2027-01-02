@@ -411,9 +411,14 @@ spec:
   {{- if not (has $gatewaysRoll (list "report" "roll")) }}
   {{- fail (printf "cluster.chartSettingsRoll.gateways is report or roll, got %q" $gatewaysRoll) }}
   {{- end }}
+  {{- $workersRoll := (dig "chartSettingsRoll" "workers" "report" .Values.cluster) | toString }}
+  {{- if not (has $workersRoll (list "report" "roll")) }}
+  {{- fail (printf "cluster.chartSettingsRoll.workers is report or roll, got %q" $workersRoll) }}
+  {{- end }}
   chartSettingsRoll:
     servers: {{ $settingsRoll }}
     gateways: {{ $gatewaysRoll }}
+    workers: {{ $workersRoll }}
     {{- /* Go durations only, the CRD's own pattern (#2825): hours, minutes
     or seconds, no d. */}}
     {{- range $k := list "gatewayReplaceEvery" "gatewaySettle" }}

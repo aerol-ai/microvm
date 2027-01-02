@@ -130,6 +130,14 @@ type ChartSettingsRollSpec struct {
 	// +kubebuilder:validation:Enum=report;roll
 	// +optional
 	Gateways string `json:"gateways,omitempty"`
+	// Workers: report (empty too) only says which workers differ, in the
+	// WorkerPodsCurrent condition. roll also retires each such worker by
+	// a decommission (a drain window, then its sandboxes move), one per
+	// zone at a time and only while no zone is short of room, as
+	// maxMachineAge retires old machines.
+	// +kubebuilder:validation:Enum=report;roll
+	// +optional
+	Workers string `json:"workers,omitempty"`
 	// GatewayReplaceEvery is the least time between two gateway
 	// replaces: 72h when unset, and never under 1h. A new gateway issues
 	// again, on first use, the certificate of each custom domain it

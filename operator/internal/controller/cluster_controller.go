@@ -1645,6 +1645,15 @@ func (r *ClusterReconciler) syncEgressFloor(ctx context.Context, c *v1.AerolClus
 		log.FromContext(ctx).Info("cannot read the API server's addresses; the workers keep the last ones", "error", err.Error())
 		return nil
 	}
+	// The chart's own floor (worker.egressDenyFloor) goes in the file too:
+	// a range added to the values reaches running workers at once, with no
+	// roll (#2803). A range taken out stays in an older worker's env until
+	// it is made again: the file only adds.
+	for _, s := range strings.Split(agentEnvValue(&tpl.Spec, envDenyFloor), ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			found = append(found, s)
+		}
+	}
 	body := strings.Join(floorFor(&tpl.Spec, found), "\n") + "\n"
 	dst := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: EgressFloorConfigMap(c.Name), Namespace: ns}}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, dst, func() error {

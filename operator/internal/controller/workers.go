@@ -120,6 +120,13 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 	for _, m := range members {
 		byID[m.NodeID] = m
 	}
+	// The workers' chart settings (#2803): reported, and retired below in
+	// roll mode. A read that fails holds no scaling: it only stops this
+	// pass's retirements for them.
+	wd, werr := r.workerSettings(ctx, c, nodes)
+	if werr != nil {
+		wd = workerDrift{}
+	}
 	fresh := false
 	for i := range c.Spec.WorkerPools {
 		pool := &c.Spec.WorkerPools[i]
@@ -168,11 +175,29 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 			}
 			continue
 		}
-		if want.calm && pool.MaxMachineAge != nil && pool.MaxMachineAge.Duration > 0 {
-			cutoff := r.Now().Add(-pool.MaxMachineAge.Duration)
-			for _, name := range oldMachines(c.Spec.Zones, zones, want.add, r.machineBirths(ctx, zones), cutoff) {
-				why := fmt.Sprintf("its machine is older than maxMachineAge (%s)", pool.MaxMachineAge.Duration)
-				if err := r.markDecommission(ctx, c, name, why); err != nil {
+		// Retirements, one per zone at a time and only while calm: a
+		// worker whose pod runs other chart settings first, when the roll
+		// may act (worker_settings.go), else the oldest machine past
+		// maxMachineAge. None while the pod templates are not the spec's:
+		// a worker made again would get a template the spec does not name.
+		if want.calm && !wd.held {
+			var cutoff *time.Time
+			var births map[string]time.Time
+			var age time.Duration
+			if pool.MaxMachineAge != nil && pool.MaxMachineAge.Duration > 0 {
+				age = pool.MaxMachineAge.Duration
+				at := r.Now().Add(-age)
+				cutoff, births = &at, r.machineBirths(ctx, zones)
+			}
+			for _, p := range retirements(c.Spec.Zones, zones, want.add, wd, births, cutoff, age) {
+				if p.chart {
+					// The record first, so the loop guard holds even if
+					// this pass ends after the mark.
+					if err := r.writeWorkerRollRecord(ctx, c, workerRollRecord{want: wd.sc.want, at: r.now()}); err != nil {
+						return err
+					}
+				}
+				if err := r.markDecommission(ctx, c, p.name, p.why); err != nil {
 					return err
 				}
 			}

@@ -1282,6 +1282,10 @@ cluster:
   chartSettingsRoll:
     servers: report
     gateways: report
+    # A worker is replaced only by a decommission (a drain window, then
+    # its sandboxes move): roll retires each such worker, one per zone at
+    # a time, only while no zone is short of room.
+    workers: report
     # Go durations: hours, minutes or seconds, no d.
     gatewayReplaceEvery: 72h
     # How long a new gateway serves before the one it replaces goes, so a
