@@ -36,21 +36,146 @@ func cmRoot(t *testing.T, key *ecdsa.PrivateKey, serial int64, notBefore time.Ti
 
 const rootCrtGet = `-n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}`
 
-// cmCertJSON is a cert-manager Certificate as kubectl get -o json prints
-// it: resourceVersion 7, rotationPolicy policy, and conditions given as
-// "Type=Status".
+// cmCertJSON is a CA Certificate of cert-manager's as kubectl get -o json
+// prints it: resourceVersion 7, revision 3, rotationPolicy policy, and
+// conditions given as "Type=Status" or "Type=Status=message".
 func cmCertJSON(policy string, conds ...string) string {
 	cs := []map[string]string{}
 	for _, c := range conds {
-		typ, st, _ := strings.Cut(c, "=")
-		cs = append(cs, map[string]string{"type": typ, "status": st, "reason": "Before"})
+		parts := strings.SplitN(c, "=", 3)
+		m := map[string]string{"type": parts[0], "status": parts[1], "reason": "Before"}
+		if len(parts) == 3 {
+			m["message"] = parts[2]
+		}
+		cs = append(cs, m)
 	}
 	b, _ := json.Marshal(map[string]any{
 		"metadata": map[string]any{"name": "c", "resourceVersion": "7"},
-		"spec":     map[string]any{"privateKey": map[string]any{"rotationPolicy": policy}},
-		"status":   map[string]any{"conditions": cs},
+		"spec":     map[string]any{"isCA": true, "privateKey": map[string]any{"rotationPolicy": policy}},
+		"status":   map[string]any{"revision": 3, "conditions": cs},
 	})
 	return string(b)
+}
+
+// cmRequest is a CertificateRequest of cert-manager's, as kubectl get -o
+// json lists it; edit changes it from the one renew caused for the
+// data-plane CA (revision 4, on key).
+func cmRequest(t *testing.T, key *ecdsa.PrivateKey, edit func(m map[string]any)) string {
+	t.Helper()
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "AerolVM test data plane"}}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]any{
+		"metadata": map[string]any{
+			"name": "aerolvm-data-plane-ca-4", "resourceVersion": "55",
+			"annotations":     map[string]any{"cert-manager.io/certificate-name": k8sDataPlaneCA, "cert-manager.io/certificate-revision": "4"},
+			"ownerReferences": []any{map[string]any{"kind": "Certificate", "name": k8sDataPlaneCA}},
+		},
+		"spec": map[string]any{
+			"username": "system:serviceaccount:cert-manager:cert-manager", "isCA": true,
+			"request":   pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}),
+			"issuerRef": map[string]any{"name": "aerolvm-root", "kind": "ClusterIssuer"},
+		},
+		"status": map[string]any{"conditions": []any{}},
+	}
+	if edit != nil {
+		edit(m)
+	}
+	b, _ := json.Marshal(map[string]any{"items": []any{m}})
+	return string(b)
+}
+
+const (
+	crListGet   = "-n cert-manager get certificaterequests -o json"
+	cmDeployGet = "get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json"
+)
+
+// The pinned cert-manager approves nothing itself: renew approves the
+// CertificateRequest it caused for the data-plane CA, after the checks the
+// install makes and the key, and says what it approved. A request that
+// fails a check, or that renew did not cause, stops renew with the
+// command that approves it; a denied one stops it too.
+func TestK8sRootRenewApprovesItsOwnRequest(t *testing.T) {
+	dpKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "AerolVM test data plane"}, IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &dpKey.PublicKey, dpKey)
+	dpB64 := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	set := func(path ...string) func(m map[string]any) {
+		return func(m map[string]any) {
+			cur := m
+			for _, p := range path[:len(path)-2] {
+				cur = cur[p].(map[string]any)
+			}
+			cur[path[len(path)-2]] = path[len(path)-1]
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		req      string
+		issuing  string // the data-plane CA's Certificate, when not the fake's
+		want     string // the error; "" when renew finishes
+		approved bool
+	}{
+		{name: "its own request", req: cmRequest(t, dpKey, nil), approved: true},
+		{name: "approved already", req: cmRequest(t, dpKey, func(m map[string]any) {
+			m["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Approved", "status": "True"}}}
+		})},
+		{name: "another revision: not this ask's", req: cmRequest(t, dpKey, func(m map[string]any) {
+			m["metadata"].(map[string]any)["annotations"] = map[string]any{"cert-manager.io/certificate-name": k8sDataPlaneCA, "cert-manager.io/certificate-revision": "9"}
+		}), want: "not there after"},
+		{name: "asked by another account", req: cmRequest(t, dpKey, set("spec", "username", "system:serviceaccount:default:someone")), want: `was asked by "system:serviceaccount:default:someone"`},
+		{name: "not for a CA", req: cmRequest(t, dpKey, func(m map[string]any) { m["spec"].(map[string]any)["isCA"] = false }), want: "is not for a CA"},
+		{name: "another issuer", req: cmRequest(t, dpKey, func(m map[string]any) {
+			m["spec"].(map[string]any)["issuerRef"] = map[string]any{"name": "someone-elses", "kind": "ClusterIssuer"}
+		}), want: `names issuer ClusterIssuer "someone-elses"`},
+		{name: "not owned by the Certificate", req: cmRequest(t, dpKey, func(m map[string]any) { m["metadata"].(map[string]any)["ownerReferences"] = []any{} }), want: "is not owned by the Certificate"},
+		{name: "on another key", req: cmRequest(t, other, nil), want: "asks for another key than the CA's"},
+		{name: "denied", req: cmRequest(t, dpKey, func(m map[string]any) {
+			m["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Denied", "status": "True"}}}
+		}), want: "was denied"},
+		{name: "issuing already, not for renew", req: cmRequest(t, dpKey, nil), issuing: cmCertJSON("Never", "Ready=True", "Issuing=True"),
+			want: "was asked while the Certificate was issuing already, not by renew"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _, _, _ := rootRenewFake(t, 200*24*time.Hour)
+			f.set(`-n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}`, dpB64)
+			old := f.answers[dpCAGet][0]
+			// The first look still finds the old root; cert-manager issues
+			// once the request is approved.
+			f.set(dpCAGet, old, old, "!ROOT-CA-B64")
+			if tc.want != "" {
+				f.set(dpCAGet, old, old)
+			}
+			if tc.issuing != "" {
+				f.set(dpIssuingGet, tc.issuing)
+			}
+			f.set(crListGet, tc.req)
+			f.set(cmDeployGet, `{"items":[]}`)
+			_, notes, err := rootRenew(t, f, false)
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("err %v, want %q\n%s", err, tc.want, notes)
+			}
+			if tc.want != "" && tc.want != "not there after" && !strings.Contains(err.Error(), "cmctl approve -n cert-manager aerolvm-data-plane-ca-4") && tc.name != "denied" {
+				t.Errorf("the stop does not give the command: %v", err)
+			}
+			patches := callsWith(f.record(), "-n cert-manager patch certificaterequest aerolvm-data-plane-ca-4 --subresource=status --type=merge -p ")
+			if (len(patches) == 1) != tc.approved || len(patches) > 1 {
+				t.Fatalf("approvals:\n%s", strings.Join(patches, "\n"))
+			}
+			if !tc.approved {
+				return
+			}
+			if !strings.Contains(patches[0], `"resourceVersion":"55"`) || !strings.Contains(patches[0], `"type":"Approved"`) || !strings.Contains(notes, "approved CertificateRequest cert-manager/aerolvm-data-plane-ca-4") {
+				t.Fatalf("approval %s\nnotes:\n%s", patches[0], notes)
+			}
+		})
+	}
 }
 
 // k8sReissue writes the whole condition list, with one Issuing, True. An
@@ -61,24 +186,31 @@ func cmCertJSON(policy string, conds ...string) string {
 // alone, and a Certificate that would get a new key is refused.
 func TestK8sReissue(t *testing.T) {
 	const get = "-n ns get certificates.cert-manager.io c -o json"
+	notCA := strings.Replace(cmCertJSON("Never"), `"isCA":true`, `"isCA":false`, 1)
 	for _, tc := range []struct {
 		name, cert, want string
-		others           int // conditions other than Issuing the write keeps
+		others           int  // conditions other than Issuing the write keeps
+		ours             bool // the request it makes is renew's to approve
 	}{
-		{"an Issuing False kept from a failed issuance", cmCertJSON("Never", "Ready=False", "Issuing=False"), "", 1},
-		{"no conditions yet", cmCertJSON("Never"), "", 0},
-		{"already issuing", cmCertJSON("Never", "Ready=True", "Issuing=True"), "", -1},
-		{"no rotation policy", cmCertJSON("", "Ready=True"), `does not keep its key (spec.privateKey.rotationPolicy is "", not Never)`, -1},
-		{"a new key each time", cmCertJSON("Always", "Ready=True"), `rotationPolicy is "Always"`, -1},
-		{"not JSON", "{", "reading Certificate ns/c", -1},
-		{"cannot be read", "!forbidden", "reading Certificate ns/c: forbidden", -1},
+		{"an Issuing False kept from a failed issuance", cmCertJSON("Never", "Ready=False", "Issuing=False"), "", 1, true},
+		{"no conditions yet", cmCertJSON("Never"), "", 0, true},
+		{"already issuing for cert-manager", cmCertJSON("Never", "Ready=True", "Issuing=True"), "", -1, false},
+		{"already issuing for a renew that stopped", cmCertJSON("Never", "Ready=True", "Issuing=True=aerolvm root renew: under the renewed root"), "", -1, true},
+		{"not a CA", notCA, "is not a CA (spec.isCA)", -1, false},
+		{"no rotation policy", cmCertJSON("", "Ready=True"), `does not keep its key (spec.privateKey.rotationPolicy is "", not Never)`, -1, false},
+		{"a new key each time", cmCertJSON("Always", "Ready=True"), `rotationPolicy is "Always"`, -1, false},
+		{"not JSON", "{", "reading Certificate ns/c", -1, false},
+		{"cannot be read", "!forbidden", "reading Certificate ns/c: forbidden", -1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newInstFake(t)
 			f.set(get, tc.cert)
-			err := k8sReissue(context.Background(), f.env(), "ns", "c", "aerolvm root renew: why")
+			asked, err := k8sReissue(context.Background(), f.env(), "ns", "c", "aerolvm root renew: why")
 			if (tc.want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err %v, want %q", err, tc.want)
+			}
+			if err == nil && (asked.rev != 4 || asked.ours != tc.ours || asked.ns != "ns" || asked.name != "c") {
+				t.Fatalf("asked = %+v; want revision 4, ours %v", asked, tc.ours)
 			}
 			patches := callsWith(f.record(), "-n ns patch certificates.cert-manager.io c --subresource=status --type=merge -p ")
 			if tc.others < 0 {
@@ -129,7 +261,7 @@ func TestK8sReissue(t *testing.T) {
 			}
 			return inner(ctx, args...)
 		}
-		if err := k8sReissue(context.Background(), env, "ns", "c", "why"); err == nil || !strings.Contains(err.Error(), "asking cert-manager to issue Certificate ns/c again: the object has been modified") {
+		if _, err := k8sReissue(context.Background(), env, "ns", "c", "why"); err == nil || !strings.Contains(err.Error(), "asking cert-manager to issue Certificate ns/c again: the object has been modified") {
 			t.Fatalf("err %v", err)
 		}
 	})
@@ -202,6 +334,8 @@ func TestK8sRootRenewCertManagerRoot(t *testing.T) {
 		// then cert-manager's new copy.
 		f.set(rootCrtGet, oldB64, oldB64, next)
 		f.set(dpCAGet, oldB64, next)
+		// No request listed yet at the look in between: nothing to approve.
+		f.set(crListGet, `{"items":[]}`)
 		return f
 	}
 	f := setup(renewedB64)
@@ -284,6 +418,11 @@ func TestK8sRootRenewAgainMovesNothing(t *testing.T) {
 	if _, wrote := f.secrets[k8sChainSecret]; !wrote || len(callsWith(rec, "patch configmap", `"root-renewed-how":"unchanged"`)) != 1 {
 		t.Fatalf("the chain Secret and the record:\n%s", rec)
 	}
+	// It has no previous end of its own (old is the renewed copy): it
+	// writes none over the one the record may hold.
+	if p := callsWith(rec, "patch configmap"); len(p) != 1 || strings.Contains(p[0], "root-previous-not-after") {
+		t.Fatalf("a run that found the root renewed wrote a previous end:\n%s", strings.Join(p, "\n"))
+	}
 	if !strings.Contains(notes, "not signed again") || !strings.Contains(notes, "already carries the renewed root") {
 		t.Errorf("notes:\n%s", notes)
 	}
@@ -291,6 +430,35 @@ func TestK8sRootRenewAgainMovesNothing(t *testing.T) {
 	out, _, err = rootRenew(t, f, true)
 	if err != nil || !strings.Contains(out, "it was signed within the last day: would not sign it again") {
 		t.Fatalf("dry run of a fresh root: %v\n%s", err, out)
+	}
+
+	// The record names this copy already (the run that renewed it wrote
+	// it, then a later step stopped): how and when it was renewed stay.
+	fresh, _ := x509.ParseCertificate(der)
+	f, _, _, _ = rootRenewFake(t, 200*24*time.Hour)
+	f.set(unMarkerGet, `{"data":{"cas":"new","ca-namespace":"cert-manager","root":"aerolvm-install","cell-name":"k3s-lab","root-renewed-how":"re-signed","root-previous-not-after":"2027-01-01T00:00:00Z","root-not-after":"`+fresh.NotAfter.UTC().Format(time.RFC3339)+`"}}`)
+	f.set(rootCrtGet, freshB64)
+	f.set(dpCAGet, freshB64)
+	if _, notes, err := rootRenew(t, f, false); err != nil {
+		t.Fatalf("%v\n%s", err, notes)
+	}
+	if p := callsWith(f.record(), "patch configmap"); len(p) != 1 || strings.Contains(p[0], "root-renewed-how") || strings.Contains(p[0], "root-previous-not-after") || strings.Contains(p[0], "root-renewed-at") {
+		t.Fatalf("a re-run overwrote the record of the renewal it found:\n%s", strings.Join(p, "\n"))
+	}
+}
+
+// The dry run says when to renew: with less than two years left (here
+// about one and a half), and not with more (about two and a half).
+func TestK8sRootRenewDryRunSaysWhenToRenew(t *testing.T) {
+	for _, tc := range []struct {
+		left time.Duration
+		want bool
+	}{{550 * 24 * time.Hour, true}, {900 * 24 * time.Hour, false}} {
+		f, _, _, _ := rootRenewFake(t, tc.left)
+		out, _, err := rootRenew(t, f, true)
+		if err != nil || strings.Contains(out, "less than 2 years left: renew it now") != tc.want {
+			t.Fatalf("%d days left: %v; says renew now %v, want %v\n%s", int(tc.left.Hours()/24), err, !tc.want, tc.want, out)
+		}
 	}
 }
 
@@ -330,6 +498,19 @@ func TestK8sRootRenewDataPlaneCAFailures(t *testing.T) {
 			}
 		})
 	}
+	// The wait ends on the renewed copy's bytes, not on its key: another
+	// copy of the root on the same key is not the one renew wrote.
+	t.Run("a ca.crt that moves to another copy on the same key", func(t *testing.T) {
+		f, key, _, _ := rootRenewFake(t, 200*24*time.Hour)
+		der, err := k8sRootCert(key, nil, "k3s-lab", instNow.Add(-48*time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.set(dpCAGet, f.answers[dpCAGet][0], base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})))
+		if _, _, err := rootRenew(t, f, false); err == nil || !strings.Contains(err.Error(), "waiting for the data-plane CA") {
+			t.Fatalf("err %v; want the wait to go on past another copy", err)
+		}
+	})
 	t.Run("already issuing", func(t *testing.T) {
 		f, _, _, _ := rootRenewFake(t, 200*24*time.Hour)
 		f.set(dpIssuingGet, cmCertJSON("Never", "Ready=True", "Issuing=True"))

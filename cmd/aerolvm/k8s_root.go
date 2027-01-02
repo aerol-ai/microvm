@@ -428,7 +428,7 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 	say("aerolvm: updated Secret %s/%s with the renewed root", o.namespace, k8sChainSecret)
 
 	// 4. The record: on the install record, what moved and when.
-	if err := k8sRecordRootRenewal(ctx, env, mark.name, old, fresh, how, now); err != nil {
+	if err := k8sRecordRootRenewal(ctx, env, mark.name, mark.data, old, fresh, how, now); err != nil {
 		return fmt.Errorf("every copy moved, but writing the record on ConfigMap %s/%s failed (%v): run renew again", k8sMarkerNS, mark.name, err)
 	}
 	return nil
