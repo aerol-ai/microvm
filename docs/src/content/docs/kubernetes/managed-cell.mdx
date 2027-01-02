@@ -262,7 +262,11 @@ A renewal keeps the root's key, so the cell's id and its pins don't change. Only
 
 Then the operator does the rest on its own. It has cert-manager issue each node certificate again, the gateways' and the workers' (at most 20 at a time), and it moves the CA copy that pod-mode sandboxes trust. It hands the renewed root to the cell with the cell's next sub-CA renewal. Running nodes and sandboxes take the renewed root without a restart.
 
-**Restart pod-mode sandboxes started before the upgrade.** A pod-mode sandbox started before you upgraded to the release that brought this renewal runs an older `toolboxd`, which never reads the root again. Restart each one (stop and start it, or make it again) before the old root's end date. Nothing names them yet ([#2840](https://github.com/aerol-ai/microvm/issues/2840)). A worker counts them in `aerolvm_kubepod_toolbox_version_mismatch_total` and logs each older version once.
+**Restart pod-mode sandboxes started before the upgrade.** A pod-mode sandbox started before you upgraded to the release that brought this renewal runs an older `toolboxd`, which never reads the root again. Restart each one (stop and start it, or make it again) before the old root's end date. Nothing counts them yet ([#2840](https://github.com/aerol-ai/microvm/issues/2840)). To find them, list the sandbox pods made before your upgrade, as in [Pod mode's upgrade notes](/kubernetes/pod-mode/#upgrades):
+
+```bash
+kubectl -n aerolvm-sandboxes get pods -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/component=sandbox --sort-by=.metadata.creationTimestamp -o jsonpath='{range .items[*]}{.metadata.creationTimestamp}{"\t"}{.metadata.name}{"\t"}{.metadata.annotations.aerolvm\.io/sandbox-id}{"\n"}{end}'
+```
 
 Each step looks first, so you can run the command again after any stop. It stops and writes nothing more when:
 - a Secret changed while it ran;

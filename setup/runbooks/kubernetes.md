@@ -1719,9 +1719,16 @@ Only its dates change. The copies then move on their own:
    **Except pod-mode sandboxes started before the upgrade that brought
    this renewal.** They run an older `toolboxd`, which never reads the
    root again. Restart each one (stop and start it, or make it again)
-   before the old copy's end date. Nothing names them yet (issue #2840);
-   a worker counts them in `aerolvm_kubepod_toolbox_version_mismatch_total`
-   and logs each older version once.
+   before the old copy's end date. Nothing counts them yet (issue #2840):
+   `aerolvm_kubepod_toolbox_version_mismatch_total` counts only pods a
+   worker takes over, not ones that kept running. To find them, list the
+   sandbox pods, oldest first, in the sandbox namespace
+   (`podMode.sandboxNamespace`, by default `aerolvm-sandboxes`):
+   `kubectl -n aerolvm-sandboxes get pods -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/component=sandbox --sort-by=.metadata.creationTimestamp -o jsonpath='{range .items[*]}{.metadata.creationTimestamp}{"\t"}{.metadata.name}{"\t"}{.metadata.annotations.aerolvm\.io/sandbox-id}{"\n"}{end}'`.
+   Each line is when the pod was made, its name, and its sandbox's ID. A
+   pod made before the upgrade (`helm -n <namespace> history <release>`)
+   runs the older `toolboxd`. A warm-pool pod shows no sandbox ID, even
+   once a sandbox took it: that sandbox's container ID is the pod's name.
 
 **Check.** The AerolCluster's events say where it stands:
 `kubectl -n <namespace> get events --field-selector involvedObject.name=<cluster>`.
