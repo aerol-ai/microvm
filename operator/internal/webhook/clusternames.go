@@ -37,8 +37,9 @@ func (h *ClusterNames) Handle(_ context.Context, req admission.Request) admissio
 		return admission.Allowed("")
 	}
 	var c v1.AerolCluster
-	if err := json.Unmarshal(req.Object.Raw, &c); err != nil {
-		// Unreadable: the API server's own schema check answers it.
+	if err := json.Unmarshal(req.Object.Raw, &c); err != nil || c.Undecodable() != nil {
+		// Unreadable (a stub decodes with no error: #2833): the API
+		// server's own schema check answers it.
 		return admission.Allowed("unreadable AerolCluster; names not checked")
 	}
 	if c.Namespace == "" {

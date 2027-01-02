@@ -466,6 +466,36 @@ forward: scaling, upgrades and decommissions all wait.
 - An invalid AerolCluster change: undo it. `kubectl describe aerolcluster`
   shows the reason.
 
+## AerolVMObjectUnreadable
+
+*Cluster mode.*
+
+**What it means.** The operator cannot read a stored AerolCluster or
+AerolNode: a value does not fit its types, such as a duration written `3d`
+under an older CRD. It holds that cell. It makes, rolls and removes none of
+its nodes, so a lost server or worker is not made again. The other cells
+go on.
+
+**Check.**
+
+- `kubectl get aerolclusters -A -o custom-columns=NAME:.metadata.name,READABLE:.status.conditions[?(@.type=="SpecReadable")].message`
+  names the cell and the field.
+- The operator's Events: `SpecUnreadable` on the object, `NodeUnreadable`
+  on a cell held for one of its AerolNodes.
+
+**Fix.**
+
+- Set the field to a value that fits, in your Helm values or with a JSON
+  patch of that one field (see [Upgrade](https://microvm.aerol.ai/kubernetes/operations/#upgrade)
+  in the docs). The cell goes on at the next change. No restart is needed.
+- A held cell can be deleted at once: the operator puts no finalizer on an
+  AerolCluster, and the cell's nodes, pods and Secrets go with it (owner
+  references).
+- After a downgrade to an operator older than this check, a
+  `SpecReadable=False` condition can stay on a cell that was held: the
+  older operator does not know the condition. It changes nothing; remove it
+  with `kubectl edit aerolcluster <name> --subresource=status`.
+
 ## AerolVMServerMaintenanceTooLong
 
 *Cluster mode.*

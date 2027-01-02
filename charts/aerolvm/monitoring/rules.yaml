@@ -177,6 +177,21 @@ groups:
           description: "The controller has returned errors for 15 minutes. It retries with backoff, so nothing it manages (scaling, upgrades, decommission) moves forward until the cause is fixed."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmoperatorreconcileerrors"
 
+      # #2833: a stored AerolCluster or AerolNode the operator cannot read
+      # holds its cell: no node is made, rolled or removed, so a lost
+      # server pod is not made again. It pages: the cell cannot heal until
+      # the value is fixed.
+      - alert: AerolVMObjectUnreadable
+        expr: max by (namespace, kind) (aerolvm_operator_undecodable_objects) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: operator
+        annotations:
+          summary: "The AerolVM operator cannot read {{ $value }} {{ $labels.kind }}(s); their cells are held"
+          description: "A stored value does not fit the operator's types (such as a duration written 3d). The operator makes, rolls and removes no node of that cell, so a lost server or worker is not made again. Other cells go on. The AerolCluster's SpecReadable condition names the field."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmobjectunreadable"
+
       # C22: a server left in maintenance mode. While any server is in
       # maintenance, the operator replaces no lost server.
       - alert: AerolVMServerMaintenanceTooLong

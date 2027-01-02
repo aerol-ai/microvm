@@ -984,6 +984,12 @@ type AerolCluster struct {
 
 	Spec   AerolClusterSpec   `json:"spec,omitempty"`
 	Status AerolClusterStatus `json:"status,omitempty"`
+
+	// A stub's decode error, the field it names, and whether its status
+	// was read (UnmarshalJSON, tolerant_decode.go). Never on the wire.
+	decodeErr    string `json:"-"`
+	decodeField  string `json:"-"`
+	statusUnread bool   `json:"-"`
 }
 
 // AerolClusterList is a list of AerolClusters.
