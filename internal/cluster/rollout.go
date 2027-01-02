@@ -440,8 +440,17 @@ func (c *Cluster) TransferLeadership(ctx context.Context, to string) (upgradewir
 			return upgradewire.LeaderTransferResponse{Leader: leader, Term: r.CurrentTerm()}, nil
 		}
 		if time.Now().After(deadline) {
-			if futureErr != nil && r.State() == raft.Leader {
-				return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusConflict, "transfer_failed", futureErr.Error(), "")
+			// This server leads at the deadline: 409, whatever raft answered.
+			// Raft's nil too: it answers nil once this server leaves its
+			// leader loop on the target's vote request, before the target
+			// has won, and if the target's election fails this server can
+			// win the next one. 503 is only for no leader at all.
+			if r.State() == raft.Leader {
+				reason := "leadership came back to this server"
+				if futureErr != nil {
+					reason = futureErr.Error()
+				}
+				return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusConflict, "transfer_failed", reason, "")
 			}
 			return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusServiceUnavailable, "transfer_failed", "no new leader was elected in time", "")
 		}
