@@ -328,6 +328,14 @@ func (r *ClusterReconciler) renewOwnSubCA(ctx context.Context, c *v1.AerolCluste
 	r.restoreAnchorMove(c, &s, anchor)
 	if anchor != nil {
 		setAnchorNotAfter(c, anchor.NotAfter)
+		// In status too, for a fleet that reads the AerolClusters and
+		// scrapes no operator. Only when it changes: the status write that
+		// ends each pass then sends the same bytes, which the API server
+		// does not store again.
+		if at := c.Status.AnchorNotAfter; at == nil || !at.Time.Equal(anchor.NotAfter) {
+			t := metav1.NewTime(anchor.NotAfter)
+			c.Status.AnchorNotAfter = &t
+		}
 	}
 	if moved, err := r.personAnchor(ctx, c, &s); err != nil || moved {
 		return err // moved: the next pass reads the Secret as it is now

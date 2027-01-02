@@ -146,6 +146,40 @@ func TestCellTakesTheCustomersRenewedRoot(t *testing.T) {
 	}
 }
 
+// status.anchorNotAfter is the end of the copy in the CA issuer's ca.crt,
+// for a fleet that reads the AerolClusters. It is set when it changes
+// only: a pass that finds the same end leaves the same value in place, so
+// the status write sends the same bytes. A moved anchor moves it.
+func TestCellStatusCarriesTheAnchorsEnd(t *testing.T) {
+	ctx := context.Background()
+	p := newSubCAPKI(t, 200*24*time.Hour)
+	c := cellCluster()
+	renewed := p.renewedRoot(p.root.NotAfter.Add(365*24*time.Hour), p.rootKey)
+	r, api, cl := clusterRig(t, c, caIssuer(subCASecretName), p.caSecret())
+	r.reconcileSubCARenewal(ctx, c, api)
+	first := c.Status.AnchorNotAfter
+	if first == nil || !first.Time.Equal(p.root.NotAfter) {
+		t.Fatalf("status.anchorNotAfter = %v; want the root's end %v", first, p.root.NotAfter)
+	}
+	dropSubCAFetch(r)
+	r.reconcileSubCARenewal(ctx, c, api)
+	if c.Status.AnchorNotAfter != first {
+		t.Fatal("an unchanged end was written again")
+	}
+	m := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: enrollwire.SubCAIssueSecret(c.Name), Namespace: testNS},
+		Data: map[string][]byte{anchorPEMKey: []byte(certPEM(renewed))}}
+	if err := cl.Create(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	dropSubCAFetch(r)
+	r.reconcileSubCARenewal(ctx, c, api) // the person's root moves the anchor
+	dropSubCAFetch(r)
+	r.reconcileSubCARenewal(ctx, c, api) // the next pass reads the moved ca.crt
+	if at := c.Status.AnchorNotAfter; at == nil || !at.Time.Equal(renewed.NotAfter) {
+		t.Fatalf("status.anchorNotAfter after a move = %v; want %v", at, renewed.NotAfter)
+	}
+}
+
 // A root with less than anchorRenewBefore left opens a renewal though the
 // sub-CA is far from its end, and says why.
 func TestCellAsksForARenewalWhenItsRootEnds(t *testing.T) {
@@ -560,7 +594,7 @@ func TestTrustAnchorDroppedByAnOldCRD(t *testing.T) {
 	cl := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
 		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 			if ac, ok := obj.(*v1.AerolCluster); ok && dropping {
-				ac.Status.TrustAnchor = nil
+				ac.Status.TrustAnchor, ac.Status.AnchorNotAfter = nil, nil
 			}
 			return cl.SubResource(sub).Update(ctx, obj, opts...)
 		},
@@ -605,6 +639,18 @@ func TestTrustAnchorDroppedByAnOldCRD(t *testing.T) {
 	cur.Status.TrustAnchor = &v1.TrustAnchorStatus{NotAfter: metav1.Now(), SHA256: "x", Key: "k", MovedAt: metav1.Now(), Source: "renewal/x"}
 	if res, err := r.writeStatusCheckingJoin(ctx, &cur, pass); err != nil || res != pass || meta.FindStatusCondition(cur.Status.Conditions, CondTrustAnchorStored) != nil {
 		t.Fatalf("a kept record: %+v, %v", res, err)
+	}
+	// status.anchorNotAfter alone, dropped: said the same way, naming it.
+	dropping = true
+	cur.Status.TrustAnchor = nil
+	end := metav1.Now()
+	cur.Status.AnchorNotAfter = &end
+	if _, err := r.writeStatusCheckingJoin(ctx, &cur, pass); err != nil {
+		t.Fatal(err)
+	}
+	cond = meta.FindStatusCondition(cur.Status.Conditions, CondTrustAnchorStored)
+	if cond == nil || cond.Reason != "FieldDropped" || !strings.Contains(cond.Message, "status.anchorNotAfter") || strings.Contains(cond.Message, "status.trustAnchor:") {
+		t.Fatalf("a dropped anchorNotAfter: condition = %+v", cond)
 	}
 }
 

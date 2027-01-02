@@ -90,8 +90,19 @@ const (
 	annotationAnchorMove = "aerolvm.io/trust-anchor-move"
 )
 
-// trustAnchorDroppedWords is TrustAnchorStored's message when dropped.
-const trustAnchorDroppedWords = "the API server dropped status.trustAnchor (the AerolCluster CRD is older than this operator): the record of the root's last move is in the TrustAnchorMoved event and the servers' audit records only; bring the cluster's AerolVM CRDs up to the operator's release"
+// trustAnchorDroppedWords is TrustAnchorStored's message, naming the
+// fields the API server dropped: status.trustAnchor (record) and
+// status.anchorNotAfter (end).
+func trustAnchorDroppedWords(record, end bool) string {
+	var lost []string
+	if record {
+		lost = append(lost, "status.trustAnchor: the record of the root's last move is in the TrustAnchorMoved event and the servers' audit records only")
+	}
+	if end {
+		lost = append(lost, "status.anchorNotAfter: a fleet that reads the AerolClusters does not see when the root this cell trusts runs out")
+	}
+	return "the API server dropped a field the operator wrote (the AerolCluster CRD is older than this operator): " + strings.Join(lost, "; ") + ". Bring the cluster's AerolVM CRDs up to the operator's release"
+}
 
 // issuerAnchor is the anchor an Issuer Secret holds: ca.crt's first
 // certificate. nil with no ca.crt: the anchor is never guessed from a

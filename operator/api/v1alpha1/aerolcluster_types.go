@@ -646,6 +646,13 @@ type AerolClusterStatus struct {
 	// whose word. Unset until one moves.
 	// +optional
 	TrustAnchor *TrustAnchorStatus `json:"trustAnchor,omitempty"`
+	// AnchorNotAfter is when the copy of the customer's root that this
+	// control-only cell's CA issuer holds (its ca.crt) runs out (#2797).
+	// The operator writes it only when it changes. A fleet that runs many
+	// cells with the chart's monitoring off reads it from the AerolCluster
+	// list instead of scraping each operator.
+	// +optional
+	AnchorNotAfter *metav1.Time `json:"anchorNotAfter,omitempty"`
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }

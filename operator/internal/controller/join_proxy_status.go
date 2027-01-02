@@ -575,7 +575,9 @@ func (r *ClusterReconciler) writeStatusCheckingJoin(ctx context.Context, c *v1.A
 	// in its event only. Said, not silent. Only a write that sends the
 	// record settles the condition: the passes after a dropped one read no
 	// record back and send none, and the record is still missing then.
-	anchorSent := c.Status.TrustAnchor != nil
+	// status.anchorNotAfter goes with it, under the same condition.
+	recordSent, endSent := c.Status.TrustAnchor != nil, c.Status.AnchorNotAfter != nil
+	anchorSent := recordSent || endSent
 	anchorHad := meta.FindStatusCondition(c.Status.Conditions, CondTrustAnchorStored)
 	if anchorSent {
 		meta.RemoveStatusCondition(&c.Status.Conditions, CondTrustAnchorStored)
@@ -583,11 +585,13 @@ func (r *ClusterReconciler) writeStatusCheckingJoin(ctx context.Context, c *v1.A
 	if err := r.Status().Update(ctx, c); err != nil {
 		return res, err
 	}
-	if anchorSent && c.Status.TrustAnchor == nil {
+	recordDropped, endDropped := recordSent && c.Status.TrustAnchor == nil, endSent && c.Status.AnchorNotAfter == nil
+	if recordDropped || endDropped {
+		words := trustAnchorDroppedWords(recordDropped, endDropped)
 		if anchorHad == nil {
-			r.event(c, corev1.EventTypeWarning, "TrustAnchorDropped", trustAnchorDroppedWords)
+			r.event(c, corev1.EventTypeWarning, "TrustAnchorDropped", words)
 		}
-		r.setCondition(c, CondTrustAnchorStored, metav1.ConditionFalse, "FieldDropped", trustAnchorDroppedWords)
+		r.setCondition(c, CondTrustAnchorStored, metav1.ConditionFalse, "FieldDropped", words)
 		// The pass's own resync, not a faster one: writing again soon
 		// stores nothing more until the CRDs are brought up, and the
 		// record is put back from the Issuer Secret at every pass.
