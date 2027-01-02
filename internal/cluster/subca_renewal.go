@@ -253,6 +253,24 @@ func (c *Cluster) SignSubCARenewal(ctx context.Context, caller string, req subca
 	if err != nil {
 		return subcawire.Renewal{}, false, subCARefused(err)
 	}
+	if moved != nil {
+		// The working proof before the record is stored, as the cell's
+		// operator makes it before it installs: the renewed sub-CA, and
+		// this server's own certificate under it, each verify with the
+		// appended root as the only anchor. The sub-CA's own chain is not
+		// enough: with no CA between it and the root, a root narrowed to
+		// path length 0 still lets it through, and only a certificate the
+		// sub-CA signed shows it. A root the operator would refuse at
+		// install is refused here, so it never comes back to the cell.
+		chain := issued[:len(issued)-1]
+		proof := [][]*x509.Certificate{chain}
+		if tr.self != nil {
+			proof = append(proof, append([]*x509.Certificate{tr.self}, chain...))
+		}
+		if err := subcawire.VerifyUnderAnchor(issued[len(issued)-1], at, proof...); err != nil {
+			return subcawire.Renewal{}, false, subCARefused(fmt.Errorf("the root appended to the signed certificate: %w", err))
+		}
+	}
 	if c.subCABeforeSignHook != nil {
 		c.subCABeforeSignHook()
 	}
@@ -291,7 +309,19 @@ func appendedRoot(anchors, issued []*x509.Certificate, now time.Time) (*AnchorRe
 		}
 	}
 	if cur == nil {
-		return nil, fmt.Errorf("the root appended to the signed certificate: %w", subcawire.ErrAnchorKey)
+		// A cell whose anchors are CAs below a root (a person brought them:
+		// none is self-signed) trusts no root at all, so a root the chain
+		// ends in is the customer's own, above those anchors: it moves
+		// nothing here. With a root as anchor, or with no anchors known, a
+		// root on another key is refused: another cell, or a person's call.
+		brought := len(anchors) > 0
+		for _, a := range anchors {
+			brought = brought && !subcawire.SelfSigned(a)
+		}
+		if !brought {
+			return nil, fmt.Errorf("the root appended to the signed certificate: %w", subcawire.ErrAnchorKey)
+		}
+		return nil, nil
 	}
 	if !last.NotAfter.After(cur.NotAfter) {
 		return nil, nil
