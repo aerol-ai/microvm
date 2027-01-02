@@ -1590,6 +1590,15 @@ spec:
           status:
             description: AerolClusterStatus is what the operator saw last.
             properties:
+              anchorNotAfter:
+                description: |-
+                  AnchorNotAfter is when the copy of the customer's root that this
+                  control-only cell's CA issuer holds (its ca.crt) runs out (#2797).
+                  The operator writes it only when it changes. A fleet that runs many
+                  cells with the chart's monitoring off reads it from the AerolCluster
+                  list instead of scraping each operator.
+                format: date-time
+                type: string
               backup:
                 description: Backup is what the backup schedule (spec.backup) last
                   did.

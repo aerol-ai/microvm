@@ -214,6 +214,10 @@ func (in *AerolClusterStatus) DeepCopyInto(out *AerolClusterStatus) {
 		*out = new(TrustAnchorStatus)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.AnchorNotAfter != nil {
+		in, out := &in.AnchorNotAfter, &out.AnchorNotAfter
+		*out = (*in).DeepCopy()
+	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
 		*out = make([]metav1.Condition, len(*in))
