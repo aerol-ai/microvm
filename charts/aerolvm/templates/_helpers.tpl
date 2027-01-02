@@ -1006,6 +1006,12 @@ up to 6 digits: never past Go's limit, about 2,562,047h; no d), the
 AerolCluster CRD's own pattern (#2825). .name is the value's name, for the message. */ -}}
 {{- define "aerolvm.checkDuration" -}}
 {{- if not (kindIs "invalid" .value) }}
+{{- /* A bare YAML number (drainWindow: 0, or --set ...=0) renders as a
+number, which the CRD's type: string refuses with a type error; say how
+to write it instead. */}}
+{{- if not (kindIs "string" .value) }}
+{{- fail (printf "%s is %v, not a string: a Go duration is a string, so quote it, such as \"0\", \"15m\" or \"720h\"" .name .value) }}
+{{- end }}
 {{- $v := toString .value }}
 {{- if or (lt (len $v) 1) (gt (len $v) 64) (not (regexMatch "^(0|([0-9]{1,6}(\\.[0-9]{1,9})?h)?([0-9]{1,6}(\\.[0-9]{1,9})?m)?([0-9]{1,6}(\\.[0-9]{1,9})?s)?([0-9]{1,6}(\\.[0-9]{1,9})?ms)?([0-9]{1,6}(\\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\\.[0-9]{1,9})?ns)?)$" $v)) }}
 {{- fail (printf "%s is a Go duration in hours, minutes or seconds, largest unit first, each unit once, up to 6 digits, such as 720h, 1h30m or 15m, got %q (no d: write 72h for 3 days)" .name $v) }}

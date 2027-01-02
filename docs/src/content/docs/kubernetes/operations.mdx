@@ -112,6 +112,8 @@ To fix it, set the value in your Helm values to a Go duration (`72h`, not `3d`) 
 kubectl -n aerolvm-system patch aerolcluster <name> --type=json -p '[{"op": "replace", "path": "/spec/workerPools/0/maxMachineAge", "value": "72h"}]'
 ```
 
+In the path, the `0` after `workerPools` is the pool's place in the list, counting from 0. The other two fields are at `/spec/workerPools/<i>/decommission/drainWindow` and `/spec/workerPools/<i>/decommission/deadline`, where `<i>` is that place.
+
 On Kubernetes 1.30 and later, a value already stored does not block a change to the other fields, so each patch goes through while another field is still bad. Fix each bad field the same way.
 
 **Pod mode:** a sandbox pod keeps the name it was made with. So after the upgrade to pod names of the form `<sandbox-id>-0`, pods made before keep their old names until the sandbox is deleted, and on EKS they share one network policy group. Finish the upgrade on every worker, then make those sandboxes again. See [Pod mode upgrades](/kubernetes/pod-mode/#upgrades).

@@ -27,7 +27,12 @@ func TestChartRefusesNonGoDurations(t *testing.T) {
 		{set: "cluster.workerPools[0].maxMachineAge=100000000000h", fail: `got "100000000000h"`},
 		{set: "cluster.workerPools[0].maxMachineAge=2562048h", fail: `got "2562048h"`},
 		{set: "cluster.workerPools[0].maxMachineAge=999999h999999h999999h", fail: `got "999999h999999h999999h"`},
-		{set: "cluster.workerPools[0].maxMachineAge=72", fail: `got "72"`},
+		// A bare number renders as a number, which the CRD's type: string
+		// refuses; the chart says to quote it.
+		{set: "cluster.workerPools[0].maxMachineAge=72", fail: `cluster.workerPools[0].maxMachineAge is 72, not a string: a Go duration is a string, so quote it`},
+		{set: "cluster.workerPools[0].decommission.drainWindow=0", fail: `cluster.workerPools[0].decommission.drainWindow is 0, not a string: a Go duration is a string, so quote it, such as "0"`},
+		{flag: "--set-json", set: "cluster.workerPools[0].decommission.deadline=1.5", fail: `cluster.workerPools[0].decommission.deadline is 1.5, not a string`},
+		{set: "cluster.workerPools[0].maxMachineAge=72h", want: `maxMachineAge: 72h`},
 		{set: "cluster.workerPools[0].decommission.drainWindow=1d", fail: `cluster.workerPools[0].decommission.drainWindow is a Go duration`},
 		{set: "cluster.workerPools[0].decommission.deadline=45 m", fail: `cluster.workerPools[0].decommission.deadline is a Go duration`},
 	} {
