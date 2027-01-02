@@ -68,6 +68,13 @@ func (p *anchorPKI) root(notAfter time.Time, key *ecdsa.PrivateKey, edit func(*x
 // node signs a node certificate for id under issuer with signer.
 func (p *anchorPKI) node(id string, issuer *x509.Certificate, signer *ecdsa.PrivateKey) (certPEM, keyPEM []byte) {
 	p.t.Helper()
+	return p.nodeWith(id, issuer, signer, nil)
+}
+
+// nodeWith is node with edit applied to the template first (an expired
+// certificate, say).
+func (p *anchorPKI) nodeWith(id string, issuer *x509.Certificate, signer *ecdsa.PrivateKey, edit func(*x509.Certificate)) (certPEM, keyPEM []byte) {
+	p.t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		p.t.Fatal(err)
@@ -80,6 +87,9 @@ func (p *anchorPKI) node(id string, issuer *x509.Certificate, signer *ecdsa.Priv
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		DNSNames:    []string{clusterServerName, "localhost", nodeIDSANprefix + id},
 		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	if edit != nil {
+		edit(tmpl)
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, issuer, &key.PublicKey, signer)
 	if err != nil {
@@ -504,6 +514,60 @@ func TestClusterTLSReloadRotatesTheNodeCertificateWhileCAIsRefused(t *testing.T)
 	}
 	if _, err := ct.reloadPass(true); err != nil || reads.Load() != 3 || ct.roots() != boot {
 		t.Fatalf("the timer's pass: %v, %d reads, pool moved %v", err, reads.Load(), ct.roots() != boot)
+	}
+}
+
+// A refused ca.crt lets a new node.crt in only on its own proof: it must
+// still verify under the pool in force. One from another CA, or one that
+// has ended, is refused as it would be with ca.crt good, and the last good
+// certificate and the pool stay, at the handshake and at the timer's pass.
+func TestClusterTLSReloadRefusesABadNodeCertificateWhileCAIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		node func(p, other *anchorPKI, inPool *x509.Certificate) (certPEM, keyPEM []byte)
+	}{
+		{"from another CA", func(p, other *anchorPKI, _ *x509.Certificate) ([]byte, []byte) {
+			return other.node("node-a", other.root(time.Now().Add(100*time.Hour), nil, nil), other.key)
+		}},
+		{"ended", func(p, _ *anchorPKI, inPool *x509.Certificate) ([]byte, []byte) {
+			return p.nodeWith("node-a", inPool, p.key, func(c *x509.Certificate) {
+				c.NotBefore, c.NotAfter = time.Now().Add(-3*time.Hour), time.Now().Add(-time.Hour)
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newAnchorPKI(t)
+			other := newAnchorPKI(t)
+			old := p.root(time.Now().Add(time.Hour), nil, nil)
+			dir := p.anchorNode("node-a", old)
+			ct, err := loadClusterTLS(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			boot, bootCert := ct.roots(), ct.live.Load().cert
+			failures := clusterTLSReloadFailures.Value()
+			certPEM, keyPEM := tc.node(p, other, old)
+			writeTLSFiles(t, dir, map[string][]byte{
+				tlsCAFile:       certsPEMOf(other.root(time.Now().Add(100*time.Hour), nil, nil)),
+				tlsNodeCertFile: certPEM, tlsNodeKeyFile: keyPEM,
+			})
+			got, err := ct.certificateForHandshake()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != bootCert || ct.live.Load().cert != bootCert || ct.current.Load() != bootCert {
+				t.Fatal("a node certificate that fails the pool in force was taken while ca.crt was refused")
+			}
+			if ct.roots() != boot || !slices.Equal(ct.bundle(), certsPEMOf(old)) {
+				t.Fatal("the refused ca.crt was taken")
+			}
+			if d := clusterTLSReloadFailures.Value() - failures; d != 1 {
+				t.Fatalf("the refused pass counted %d failures; want 1", d)
+			}
+			if again, err := ct.reloadPass(true); err != nil || again != bootCert || ct.roots() != boot {
+				t.Fatalf("the timer's pass: %v, the certificate kept %v, the pool kept %v", err, again == bootCert, ct.roots() == boot)
+			}
+		})
 	}
 }
 
