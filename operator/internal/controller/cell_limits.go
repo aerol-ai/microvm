@@ -376,7 +376,7 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	// The chart's settings that reach running servers (#2803,
 	// chart_settings.go): compared on every cell with servers, and always
 	// reported. The roll takes them only when the cell asks for it.
-	sc := r.readServerChart(ctx, c)
+	sc := r.readRoleChart(ctx, c, TemplateServer)
 	type seen struct {
 		node  v1.AerolNode
 		pod   *corev1.Pod
@@ -407,15 +407,15 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		// A server held for maintenance runs no sandboxd: it is not
 		// compared, and its pod is made again when it comes back.
 		if pod.Labels[v1.AnnotationMaintenance] != "true" {
-			switch chart, notes, why := sc.drift(c, &n, &pod, r.TrialsOnly); {
+			switch d, why := sc.drift(c, &n, &pod, r.TrialsOnly); {
 			case why != "":
 				if unknown == "" {
 					unknown = n.Name + ": " + why
 				}
-			case len(chart) > 0:
+			case len(d.settings) > 0:
 				compared++
-				s.chart = chart
-				chartDrift = append(chartDrift, serverDrift{node: n.Name, settings: chart, notes: notes})
+				s.chart = d.settings
+				chartDrift = append(chartDrift, serverDrift{node: n.Name, settings: d.settings, notes: d.notes})
 			default:
 				compared++
 			}

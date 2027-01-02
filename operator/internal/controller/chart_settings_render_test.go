@@ -149,8 +149,9 @@ func TestRenderedServerTemplateShowsNoDrift(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", env, err)
 		}
-		sc := &serverChart{tpl: tpl, ok: true}
-		if drift, _, why := sc.drift(c, n, pod, false); why != "" || len(drift) != 0 {
+		sc := &roleChart{tpl: tpl, ok: true}
+		if d, why := sc.drift(c, n, pod, false); why != "" || len(d.settings) != 0 {
+			drift := d.settings
 			t.Fatalf("%s: drift %v %q", env, drift, why)
 		}
 	}
@@ -235,8 +236,9 @@ func TestOldServerPodsShowNoDrift(t *testing.T) {
 		}
 		n := &v1.AerolNode{Spec: v1.AerolNodeSpec{Cluster: c.Name, Role: v1.RoleServer, Zone: c.Spec.Zones[0]}}
 		n.Name, n.Namespace = pod.Name, pod.Namespace
-		sc := &serverChart{tpl: tpl, ok: true}
-		drift, notes, why := sc.drift(c, n, &pod, false)
+		sc := &roleChart{tpl: tpl, ok: true}
+		d, why := sc.drift(c, n, &pod, false)
+		drift, notes := d.settings, d.notes
 		if why != "" || !slices.Equal(drift, want) {
 			t.Errorf("a %s server pod: drift %v %q, want %v", version, drift, why, want)
 			continue
@@ -248,8 +250,36 @@ func TestOldServerPodsShowNoDrift(t *testing.T) {
 		bigger := c.DeepCopy()
 		bigger.Spec.Servers.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("3")
 		more := append([]string{"cluster.servers.resources"}, want...)
-		if drift, _, why := (&serverChart{tpl: tpl, ok: true}).drift(bigger, n, &pod, false); why != "" || !slices.Equal(drift, more) {
-			t.Errorf("a %s server pod, a new CPU request: drift %v %q, want %v", version, drift, why, more)
+		if d, why := (&roleChart{tpl: tpl, ok: true}).drift(bigger, n, &pod, false); why != "" || !slices.Equal(d.settings, more) {
+			t.Errorf("a %s server pod, a new CPU request: drift %v %q, want %v", version, d.settings, why, more)
+		}
+	}
+}
+
+// A gateway made from the chart's own template, judged against it, shows
+// no drift and stamps: the gateways' comparison on real templates.
+func TestRenderedGatewayTemplateShowsNoDrift(t *testing.T) {
+	for _, env := range []string{"AEROLVM_CHART_CLUSTER_LOCAL", "AEROLVM_CHART_CLUSTER_FIXTURE", "AEROLVM_CHART_CLUSTER_REMOTE", "AEROLVM_CHART_CLUSTER_REMOTE_TOKEN"} {
+		path := os.Getenv(env)
+		if path == "" {
+			t.Logf("%s not set", env)
+			continue
+		}
+		cm, c := renderedCell(t, path)
+		tpl, err := ParsePodTemplate(cm.Data[TemplateGateway])
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := &v1.AerolNode{Spec: v1.AerolNodeSpec{Cluster: c.Name, Role: v1.RoleGateway, Zone: c.Spec.Zones[0]}}
+		n.Name, n.Namespace = c.Name+"-gateway-abc12", "aerolvm-system"
+		pod, err := Stamp(*tpl.DeepCopy(), StampInput{Cluster: c, Node: n, Namespace: n.Namespace, Version: c.Spec.Version,
+			JoinURL: testJoinURL, JoinCA: testJoinCA})
+		if err != nil {
+			t.Fatalf("%s: %v", env, err)
+		}
+		sc := &roleChart{role: TemplateGateway, tpl: tpl, ok: true}
+		if d, why := sc.drift(c, n, pod, false); why != "" || len(d.settings) != 0 {
+			t.Fatalf("%s: drift %v %q", env, d.settings, why)
 		}
 	}
 }

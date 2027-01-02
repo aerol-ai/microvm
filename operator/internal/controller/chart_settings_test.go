@@ -749,19 +749,19 @@ func TestChartSettingsStampFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc := &serverChart{ok: true, tpl: tpl}
+	sc := &roleChart{ok: true, tpl: tpl}
 	c := localChartCell()
 	n := server("prod-server-0", v1.StateServing)
 	n.Spec.Role = "nope"
-	if _, _, why := sc.drift(c, n, &corev1.Pod{}, false); !strings.Contains(why, "would not stamp") {
+	if _, why := sc.drift(c, n, &corev1.Pod{}, false); !strings.Contains(why, "would not stamp") {
 		t.Fatalf("a node of no role stamped: %q", why)
 	}
 	g := chartRig(t, c, serverTemplates(t), serverTemplates(t), nil)
-	g.r.reportServerChart(g.c, &serverChart{ok: true}, 3, 2, nil, "prod-server-2: a pod made now would not stamp")
+	g.r.reportServerChart(g.c, &roleChart{ok: true}, 3, 2, nil, "prod-server-2: a pod made now would not stamp")
 	if st, msg := g.current(t); st != "Unknown/TemplatesNotRead" || !strings.Contains(msg, "would not stamp") {
 		t.Fatalf("ServerPodsCurrent %s %q", st, msg)
 	}
-	g.r.reportServerChart(g.c, &serverChart{ok: true}, 0, 0, nil, "")
+	g.r.reportServerChart(g.c, &roleChart{ok: true}, 0, 0, nil, "")
 	if st, _ := g.current(t); st != "" {
 		t.Fatalf("no servers: %s", st)
 	}

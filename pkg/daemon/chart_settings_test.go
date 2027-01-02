@@ -8,8 +8,8 @@ import (
 	"testing"
 )
 
-// cluster.chartSettingsRoll.servers (#2803): report by default, roll when
-// set, and nothing else.
+// cluster.chartSettingsRoll (#2803): servers and gateways report by
+// default, roll when set, and nothing else; gatewayReplaceEvery 72h.
 func TestChartSettingsRollValue(t *testing.T) {
 	helm := chartHelm(t)
 	base := []string{"--set", "mode=cluster", "--set", "cluster.zones={z-a,z-b,z-c}",
@@ -22,6 +22,11 @@ func TestChartSettingsRollValue(t *testing.T) {
 		{want: "servers: report"},
 		{set: "cluster.chartSettingsRoll.servers=roll", want: "servers: roll"},
 		{set: "cluster.chartSettingsRoll.servers=always", fail: `cluster.chartSettingsRoll.servers is report or roll, got "always"`},
+		{want: "gateways: report"},
+		{want: `gatewayReplaceEvery: "72h"`},
+		{set: "cluster.chartSettingsRoll.gateways=roll", want: "gateways: roll"},
+		{set: "cluster.chartSettingsRoll.gatewayReplaceEvery=168h", want: `gatewayReplaceEvery: "168h"`},
+		{set: "cluster.chartSettingsRoll.gateways=always", fail: `cluster.chartSettingsRoll.gateways is report or roll, got "always"`},
 	} {
 		args := base
 		if tc.set != "" {
@@ -37,7 +42,7 @@ func TestChartSettingsRollValue(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tc.set, err)
 		}
-		if !strings.Contains(out, "chartSettingsRoll:\n    "+tc.want+"\n") {
+		if !strings.Contains(out, "\n  chartSettingsRoll:\n") || !strings.Contains(out, "\n    "+tc.want+"\n") {
 			t.Fatalf("%s: no %q in the AerolCluster", tc.set, tc.want)
 		}
 		if !regexp.MustCompile(`\n  podTemplatesDigest: "[0-9a-f]{64}"\n`).MatchString(out) {
