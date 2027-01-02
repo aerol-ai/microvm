@@ -63,6 +63,9 @@ func k8sRootByCertManager(ctx context.Context, env k8sEnv, caNS string, old *x50
 	if err := subcawire.CheckAnchorCopy(old, fresh, now); err != nil {
 		return nil, fmt.Errorf("the root cert-manager issued in Secret %s/%s is not a renewal of the old one (%v): nothing else was changed; a root on another key is another cell", caNS, k8sRootSecret, err)
 	}
+	if err := subcawire.SameLimits(old, fresh); err != nil {
+		return nil, fmt.Errorf("the root cert-manager issued in Secret %s/%s does not keep the old one's limits (%v): nothing else was changed. Running nodes would refuse it until a restart: make Certificate %s/%s ask for the old root's limits, then run renew again", caNS, k8sRootSecret, err, caNS, k8sRootCertificate)
+	}
 	say("aerolvm: cert-manager renewed the root in Secret %s/%s: it now expires %s", caNS, k8sRootSecret, fresh.NotAfter.UTC().Format(time.RFC3339))
 	return fresh, nil
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -12,9 +13,12 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 )
 
 // cmRoot is a root as cert-manager's SelfSigned issuer makes it (installs
@@ -444,6 +448,87 @@ func TestK8sRootRenewAgainMovesNothing(t *testing.T) {
 	}
 	if p := callsWith(f.record(), "patch configmap"); len(p) != 1 || strings.Contains(p[0], "root-renewed-how") || strings.Contains(p[0], "root-previous-not-after") || strings.Contains(p[0], "root-renewed-at") {
 		t.Fatalf("a re-run overwrote the record of the renewal it found:\n%s", strings.Join(p, "\n"))
+	}
+}
+
+// A renewal keeps the root's own limits, whatever today's template says
+// (k8sRootCert: path length 1, three key usages, no name limits): a root
+// an older install made with path length 2, cert signing only, an
+// extended key usage, name limits and its own key id is signed again with
+// each of them, byte for byte. Only the serial and the dates move, so a
+// running node takes it (subcawire.SameLimits).
+func TestK8sRootRenewKeepsTheRootsLimits(t *testing.T) {
+	f, key, _, keyPEM := rootRenewFake(t, 200*24*time.Hour)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(42), Subject: pkix.Name{CommonName: "AerolVM k3s-lab root", Organization: []string{"an older install"}},
+		NotBefore: instNow.Add(-9 * 365 * 24 * time.Hour), NotAfter: instNow.Add(200 * 24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, MaxPathLen: 2,
+		KeyUsage:            x509.KeyUsageCertSign,
+		ExtKeyUsage:         []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		PermittedDNSDomains: []string{"cell.example"},
+		SubjectKeyId:        []byte{9, 9, 9, 9},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, _ := x509.ParseCertificate(der)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	var m map[string]any
+	_ = json.Unmarshal(k8sRootSecretDoc("cert-manager", "", certPEM, keyPEM), &m)
+	m["metadata"].(map[string]any)["resourceVersion"] = "4711"
+	whole, _ := json.Marshal(m)
+	f.set("-n cert-manager get secret aerolvm-root-ca -o json", string(whole))
+	f.set(rootCrtGet, base64.StdEncoding.EncodeToString(certPEM))
+	f.set(dpCAGet, base64.StdEncoding.EncodeToString(certPEM), "!ROOT-CA-B64")
+	if _, notes, err := rootRenew(t, f, false); err != nil {
+		t.Fatalf("%v\n%s", err, notes)
+	}
+	d := parseRootDoc(t, f)
+	certs, err := k8sPEMCerts(d.Data["tls.crt"])
+	if err != nil || len(certs) != 1 {
+		t.Fatalf("the renewed root: %v", err)
+	}
+	fresh := certs[0]
+	if err := subcawire.SameLimits(old, fresh); err != nil {
+		t.Fatalf("the renewal changed the root's limits: %v", err)
+	}
+	if fresh.MaxPathLen != 2 || fresh.KeyUsage != x509.KeyUsageCertSign || len(fresh.ExtKeyUsage) != 2 || !slices.Equal(fresh.PermittedDNSDomains, []string{"cell.example"}) ||
+		!bytes.Equal(fresh.SubjectKeyId, old.SubjectKeyId) || !bytes.Equal(fresh.RawSubject, old.RawSubject) {
+		t.Fatalf("the renewal is not the old root with new dates: %+v", fresh)
+	}
+	if fresh.SerialNumber.Cmp(old.SerialNumber) == 0 || !fresh.NotAfter.After(old.NotAfter) {
+		t.Fatal("the renewal did not move the serial and the end")
+	}
+}
+
+// cert-manager's path has the same backstop: a root it issued again on the
+// same key with other limits (narrower here, so a renewal by
+// CheckAnchorCopy) stops renew before anything else moves.
+func TestK8sRootRenewCertManagerRootWithOtherLimits(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	_, oldB64 := cmRoot(t, key, 1, instNow.Add(-7*365*24*time.Hour), 10*365*24*time.Hour)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "AerolVM k3s-lab root"},
+		NotBefore: instNow.Add(-time.Minute), NotAfter: instNow.Add(10 * 365 * 24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	narrowB64 := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	f, _, _, _ := rootRenewFake(t, 200*24*time.Hour)
+	f.set(unMarkerGet, `{"data":{"cas":"new","ca-namespace":"cert-manager","cell-name":"k3s-lab"}}`)
+	f.set("-n cert-manager get certificates.cert-manager.io aerolvm-root --ignore-not-found -o name", "certificate.cert-manager.io/aerolvm-root")
+	f.set("-n cert-manager get certificates.cert-manager.io aerolvm-root -o json", cmCertJSON("Never", "Ready=True"))
+	f.set(rootCrtGet, oldB64, oldB64, narrowB64)
+	f.set(crListGet, `{"items":[]}`)
+	if _, _, err := rootRenew(t, f, false); err == nil || !strings.Contains(err.Error(), "does not keep the old one's limits") {
+		t.Fatalf("a renewed root with other limits: %v", err)
+	}
+	if rec := f.record(); strings.Contains(rec, "aerolvm-data-plane-ca --subresource") || strings.Contains(rec, "patch configmap") {
+		t.Fatalf("moved something after a root with other limits:\n%s", rec)
 	}
 }
 

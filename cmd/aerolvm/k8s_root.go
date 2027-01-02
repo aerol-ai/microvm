@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -68,9 +69,9 @@ const (
 // 1.26 the crypto calls themselves ignore the reader they are given.
 var k8sSerialRand io.Reader = rand.Reader
 
-// k8sRootCert self-signs a root CA on key: path length 1, ten years from
-// an hour ago. subject is the old root's raw subject on a renewal (so the
-// name stays byte for byte), or nil for a new root of cell.
+// k8sRootCert self-signs a new root CA for cell on key: path length 1,
+// ten years from an hour ago. subject, when set, is a raw subject to use
+// as is. A renewal is k8sRootRenewal: the old root's own limits.
 func k8sRootCert(key *ecdsa.PrivateKey, subject []byte, cell string, now time.Time) ([]byte, error) {
 	serial, err := rand.Int(k8sSerialRand, new(big.Int).Lsh(big.NewInt(1), 127))
 	if err != nil {
@@ -87,6 +88,45 @@ func k8sRootCert(key *ecdsa.PrivateKey, subject []byte, cell string, now time.Ti
 	}
 	return x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 }
+
+// k8sRootRenewal self-signs old again on key, ten years from an hour ago:
+// the same name, key id and limits, with a new serial and new dates. A
+// renewal is the same root with new dates, so the limits come from old,
+// not from today's k8sRootCert: a root an older install made keeps its
+// own, and every running process that trusts old takes the renewal
+// (subcawire.SameLimits). The limit extensions (basic constraints, key
+// usage, extended key usage, name constraints) are copied byte for byte:
+// the fields alone, encoded again, need not give the same bytes.
+func k8sRootRenewal(old *x509.Certificate, key *ecdsa.PrivateKey, now time.Time) ([]byte, error) {
+	serial, err := rand.Int(k8sSerialRand, new(big.Int).Lsh(big.NewInt(1), 127))
+	if err != nil {
+		return nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		RawSubject:   old.RawSubject,
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(k8sRootLife),
+		SubjectKeyId: old.SubjectKeyId,
+		// As old has them, for crypto/x509's own checks; the extensions
+		// below are what the certificate carries.
+		IsCA: old.IsCA, BasicConstraintsValid: old.BasicConstraintsValid,
+		MaxPathLen: old.MaxPathLen, MaxPathLenZero: old.MaxPathLenZero,
+		KeyUsage: old.KeyUsage, ExtKeyUsage: old.ExtKeyUsage, UnknownExtKeyUsage: old.UnknownExtKeyUsage,
+	}
+	for _, e := range old.Extensions {
+		for _, id := range k8sRootLimitExtensions {
+			if e.Id.Equal(id) {
+				tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, e)
+			}
+		}
+	}
+	return x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+}
+
+// k8sRootLimitExtensions are the extensions that set what a root may sign
+// (as subcawire.SameLimits compares them).
+var k8sRootLimitExtensions = []asn1.ObjectIdentifier{{2, 5, 29, 19}, {2, 5, 29, 15}, {2, 5, 29, 37}, {2, 5, 29, 30}}
 
 // k8sRootSecretDoc is the root's Secret as JSON, for kubectl create (or,
 // with rv, replace) -f -. It is built in a byte buffer, not from strings,
@@ -486,7 +526,7 @@ func k8sRootResign(ctx context.Context, env k8sEnv, caNS string, old *x509.Certi
 		return nil, fmt.Errorf("Secret %s/%s, tls.key: %v", caNS, k8sRootSecret, err)
 	}
 	var fresh *x509.Certificate
-	der, err := k8sRootCert(key, old.RawSubject, "", now)
+	der, err := k8sRootRenewal(old, key, now)
 	if err == nil {
 		fresh, err = x509.ParseCertificate(der)
 	}
@@ -500,6 +540,12 @@ func k8sRootResign(ctx context.Context, env k8sEnv, caNS string, old *x509.Certi
 	}
 	if err := subcawire.CheckAnchorCopy(old, fresh, now); err != nil {
 		return nil, fmt.Errorf("the re-signed root is not a renewal of the old one (%v): nothing was written", err)
+	}
+	// The rule each running node and sandbox takes a renewed root by
+	// (subcawire.CheckAnchorBundle): k8sRootRenewal keeps the limits, so
+	// this only stops a root it could not copy them for.
+	if err := subcawire.SameLimits(old, fresh); err != nil {
+		return nil, fmt.Errorf("the re-signed root does not keep the old one's limits (%v): nothing was written. Running nodes would refuse it until a restart", err)
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	next := k8sRootSecretDoc(caNS, s.Metadata.ResourceVersion, certPEM, keyPEM)
