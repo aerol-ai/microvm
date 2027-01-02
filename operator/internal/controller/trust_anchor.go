@@ -379,18 +379,22 @@ func olderAnchorCopy(s *corev1.Secret, anchor *x509.Certificate) bool {
 // issuingNow counts the cluster's node Certificates that are issuing: the
 // pace of a re-issue keeps it at most nodeReissueAtOnce.
 func (r *ClusterReconciler) issuingNow(ctx context.Context, c *v1.AerolCluster) (int, error) {
-	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(certificateGVK.GroupVersion().WithKind(certificateGVK.Kind + "List"))
-	if err := r.List(ctx, list, client.InNamespace(c.Namespace), client.MatchingLabels{LabelCluster: c.Name}); err != nil {
-		if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
-			return 0, nil
-		}
-		return 0, err
-	}
 	n := 0
-	for i := range list.Items {
-		if st, _, _ := crCondition(&list.Items[i], "Issuing"); st == "True" {
-			n++
+	// Every namespace a node Certificate is in (nodeCertSecrets): the
+	// pace is one for the cell, workers included.
+	for _, ns := range r.nodeNamespaces(c) {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(certificateGVK.GroupVersion().WithKind(certificateGVK.Kind + "List"))
+		if err := r.List(ctx, list, client.InNamespace(ns), client.MatchingLabels{LabelCluster: c.Name}); err != nil {
+			if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
+				return 0, nil
+			}
+			return 0, err
+		}
+		for i := range list.Items {
+			if st, _, _ := crCondition(&list.Items[i], "Issuing"); st == "True" {
+				n++
+			}
 		}
 	}
 	return n, nil

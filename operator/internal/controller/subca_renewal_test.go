@@ -844,7 +844,7 @@ func TestReissueFailures(t *testing.T) {
 		},
 	})
 	r = &ClusterReconciler{Client: getErr, Now: time.Now}
-	if ok, err := r.reissue(ctx, c, "x"); ok || err == nil {
+	if ok, err := r.reissue(ctx, c, c.Namespace, "x"); ok || err == nil {
 		t.Fatal("a refused read")
 	}
 }

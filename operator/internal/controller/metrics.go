@@ -98,6 +98,13 @@ var (
 		Name: "aerolvm_cell_anchor_not_after_seconds",
 		Help: "When the copy of the customer's root the cell's CA issuer holds runs out, in Unix seconds (#2797): every server trusts that copy.",
 	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	// The same date on the customer's side (trust_anchor_customer.go): the
+	// newest copy of its root that its own Secrets hold, on the key the
+	// cell was enrolled with. The cell's copy moves only after this one.
+	cellRootNotAfter = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_cell_root_not_after_seconds",
+		Help: "When the newest copy of the customer's root its own Secrets hold runs out, in Unix seconds (#2797): renew the root on the same key before then.",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
 	// The remote cell's enrollment credential (credential_renewal.go,
 	// #2300), labelled like the sub-CA's. The two give its life: the
 	// operator renews it at 2/3, a warning fires at 1/3 left, and a page
@@ -173,6 +180,6 @@ var (
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
-		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, edgeACMEDNSChallengeHeld, subCANotAfter, cellAnchorNotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries,
+		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, edgeACMEDNSChallengeHeld, subCANotAfter, cellAnchorNotAfter, cellRootNotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries,
 		secretReadsPastCache, cellsWithoutOperator, cellLimitsGeneration, backupLastSuccess, backupSince, backupLastRunFailed, backupNotSupported)
 }
