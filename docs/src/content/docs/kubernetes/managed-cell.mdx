@@ -136,7 +136,7 @@ kubectl -n aerolvm-system port-forward svc/aerolvm-gateway 21212:21212 &
 aerolvm login http://127.0.0.1:21212 --name my-cell
 ```
 
-`aerolvm login` reads your identity file's issuers from the gateway and opens your browser to sign in with your identity provider. Your groups give you your role, through the bindings in your identity file. To make API tokens, you need the admin role.
+`aerolvm login` reads your identity file's issuers from the gateway and opens your browser to sign in with your identity provider. It offers only an issuer that has a CLI client (`clients.cli`, as in the example in [Step 2](#step-2-install)). Your groups give you your role, through the bindings in your identity file. To make API tokens, you need the admin role.
 
 For an app, make an API token of its own. The command runs at the gateway you signed in to:
 
@@ -152,7 +152,7 @@ export SB_PAT_TOKEN=<your API token>
 ```
 
 <Aside type="caution" title="If nobody can sign in">
-With no identity file, `aerolvm login` finds no way to sign in, and no gateway will make a first API token: a gateway makes tokens only for someone who signed in, or who has a token already. Add your identity file to your values file, as in [Step 2](#step-2-install), and run the install again with it.
+With no identity file, `aerolvm login` offers no sign-in and asks for an API token, which nobody has yet. No gateway will make a first API token: a gateway makes tokens only for someone who signed in, or who has a token already. To fix it, see [Add an identity file later](#add-an-identity-file-later). Running the install again with the file is not enough by itself.
 </Aside>
 
 Then make a sandbox:
@@ -242,6 +242,21 @@ Then make a sandbox:
 </Tabs>
 
 To test the sandboxes' walls too, run `aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers` after you sign in. Its probe sandboxes need your API token.
+
+### Add an identity file later
+
+A cell installed with no identity file takes one in two steps:
+
+1. Add the file to your values file, as in [Step 2](#step-2-install), and run the install again with it.
+2. Make the gateway pods again. A gateway pod reads the identity file only when it is made, and the operator does not make running pods again when a setting changes ([#2803](https://github.com/aerol-ai/microvm/issues/2803) tracks that). Delete the gateway pods one at a time. Wait until the replacement's AerolNode says `Serving` before you delete the next one. If you delete them all at once, the API and every sandbox link go down until they are back.
+
+   ```bash title="Your machine"
+   kubectl -n aerolvm-system get aerolnodes
+   kubectl -n aerolvm-system delete pod <gateway>
+   kubectl -n aerolvm-system get aerolnodes -w
+   ```
+
+The first new gateway signs the file as its first version. The other gateways and the workers use it within about a minute. The workers need no change: they use only a version your gateways signed, with or without a file of their own. Then sign in as above.
 
 ## Options
 
