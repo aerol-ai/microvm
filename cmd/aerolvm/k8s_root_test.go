@@ -442,9 +442,20 @@ func rootRenewFake(t *testing.T, notAfterIn time.Duration) (*instFake, *ecdsa.Pr
 	f.set("-n cert-manager get secret aerolvm-root-ca -o json", string(whole))
 	dp := pfCA("AerolVM test data plane", nil, false)
 	f.set(`-n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}`, pfB64(dp))
+	// The data-plane CA carries the old root until cert-manager issues it
+	// again; then the root renew just wrote (#2797).
+	f.set(dpCAGet, base64.StdEncoding.EncodeToString(certPEM), "!ROOT-CA-B64")
+	f.set(dpIssuingGet, "False")
 	f.set("replace -f -", "")
 	return f, key, old, keyPEM
 }
+
+// dpCAGet and dpIssuingGet are renew's reads of the data-plane CA's
+// Secret (ca.crt) and of its Certificate's Issuing condition.
+const (
+	dpCAGet      = `-n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.ca\.crt}`
+	dpIssuingGet = `-n cert-manager get certificates.cert-manager.io aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Issuing")].status}`
+)
 
 // rootLabelGet is renew's read of the root Secret's managed-by label.
 const rootLabelGet = `-n cert-manager get secret aerolvm-root-ca -o jsonpath={.metadata.labels.app\.kubernetes\.io/managed-by}`
@@ -541,7 +552,8 @@ func TestK8sRootRenewDryRun(t *testing.T) {
 		t.Fatalf("a dry run read the key or wrote:\n%s", rec)
 	}
 	for _, w := range []string{"root \"AerolVM k3s-lab root\" in Secret cert-manager/aerolvm-root-ca expires " + old.NotAfter.UTC().Format(time.RFC3339),
-		"less than a year left: renew it now", "would re-sign it with its own key"} {
+		"less than 2 years left: renew it now", "would re-sign it with its own key",
+		"would then ask cert-manager to issue Certificate cert-manager/aerolvm-data-plane-ca again under it"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("output lacks %q:\n%s", w, out)
 		}
@@ -564,9 +576,6 @@ func TestK8sRootRenewRefusals(t *testing.T) {
 		want string
 		read bool // the key was read
 	}{
-		{"cert-manager's root", func(f *instFake) {
-			f.set("-n cert-manager get certificates.cert-manager.io aerolvm-root --ignore-not-found -o name", "certificate.cert-manager.io/aerolvm-root")
-		}, "cert-manager renews this cell's root", false},
 		{"no record of the root", func(f *instFake) {
 			f.set(unMarkerGet, `{"data":{"cas":"new","ca-namespace":"cert-manager"}}`)
 		}, "does not say this install made Secret cert-manager/aerolvm-root-ca", false},
@@ -582,7 +591,9 @@ func TestK8sRootRenewRefusals(t *testing.T) {
 		}, "writing Secret cert-manager/aerolvm-root-ca: Forbidden", true},
 		{"a certificate that moved", func(f *instFake) {
 			other, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-			der, _ := k8sRootCert(other, nil, "other", time.Now())
+			// Older than a day: a root signed that recently is not signed
+			// again (k8sRootFresh).
+			der, _ := k8sRootCert(other, nil, "other", instNow.Add(-48*time.Hour))
 			f.set(`-n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}`, base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})))
 		}, "changed while it was read: nothing was written", true},
 	} {
@@ -634,8 +645,11 @@ func TestK8sRootCommand(t *testing.T) {
 	if code := h.run("k8s", "root", "renew", "--kube-context", "k3s", "--dry-run"); code != exitOK || !strings.Contains(h.stdout.String(), "would re-sign it") {
 		t.Fatalf("exit %d: %s %s", code, h.stdout.String(), h.stderr.String())
 	}
+	// A root cert-manager made is now renewed through cert-manager
+	// (#2797): the command goes on to its Certificate, which this fake
+	// cannot answer.
 	f.set("-n cert-manager get certificates.cert-manager.io aerolvm-root --ignore-not-found -o name", "certificate.cert-manager.io/aerolvm-root")
-	if code := h.run("k8s", "root", "renew", "--kube-context", "k3s"); code != exitError || !strings.Contains(h.stderr.String(), "cert-manager renews") {
+	if code := h.run("k8s", "root", "renew", "--kube-context", "k3s"); code != exitError || !strings.Contains(h.stderr.String(), "reading Certificate cert-manager/aerolvm-root") {
 		t.Fatalf("exit %d: %s", code, h.stderr.String())
 	}
 }
@@ -713,10 +727,10 @@ func TestK8sRootRenewFailures(t *testing.T) {
 		{"the write fails", func(f *instFake) { f.set("replace -f -", "!Error from server (Forbidden): secrets is forbidden") }, "writing Secret cert-manager/aerolvm-root-ca: "},
 		{"the data-plane CA cannot be read", func(f *instFake) {
 			f.set(`-n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}`, "!forbidden")
-		}, "the root is renewed, but reading Secret cert-manager/aerolvm-data-plane-ca failed"},
+		}, "the root is renewed, but reading Secret cert-manager/aerolvm-data-plane-ca: forbidden"},
 		{"the data-plane CA is not one", func(f *instFake) {
 			f.set(`-n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}`, "bm90IGEgY2VydA==")
-		}, "the root is renewed, but Secret cert-manager/aerolvm-data-plane-ca, tls.crt, is not a certificate"},
+		}, "the root is renewed, but reading Secret cert-manager/aerolvm-data-plane-ca: tls.crt holds no certificate"},
 		{"the chain cannot be written", func(f *instFake) {
 			f.set(rootChainMake, "!forbidden")
 		}, "the root is renewed, but writing Secret aerolvm-system/aerolvm-data-plane-ca-chain failed"},
