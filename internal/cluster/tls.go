@@ -125,6 +125,20 @@ type ClusterTLS struct {
 	certMu   sync.RWMutex
 	certMark string
 	current  atomic.Pointer[tls.Certificate]
+	// caPath is ca.crt's path when loaded from files: then ca.crt is read
+	// again with node.crt (tls_reload.go). "" otherwise.
+	caPath string
+	// live is the last good pass: ca.crt and this node's certificate,
+	// swapped as one. nil until the first.
+	live     atomic.Pointer[liveTLS]
+	reloadMu sync.Mutex
+	// ourPools are the CA pools this node trusted, so withRoots swaps only
+	// those for the current one.
+	ourPools sync.Map
+	// anchorAudit writes the audit record of each CA certificate ca.crt
+	// moved to a renewed copy (setAnchorAudit). Its owner sets it while
+	// handshakes may already run, so it is atomic.
+	anchorAudit atomic.Pointer[func(AnchorReload)]
 	// nodeID is extracted from the local node cert's required DNS/URI SAN of
 	// the form node:<id>.
 	nodeID string
@@ -244,9 +258,21 @@ func loadClusterTLS(dir string) (*ClusterTLS, error) {
 	recordClusterTLSExpiry(leafExpiry, caExpiry)
 	loaded := &ClusterTLS{
 		caPool: pool, caPEM: caBytes, nodeCert: cert, nodeID: nodeID,
-		certPath: certPath, keyPath: keyPath,
+		certPath: certPath, keyPath: keyPath, caPath: filepath.Join(dir, tlsCAFile),
 	}
 	loaded.current.Store(&loaded.nodeCert)
+	loaded.ourPools.Store(pool, struct{}{})
+	// The boot read is the first pass: the next handshake reads the files
+	// again only if they changed since. ca.crt's CAs are parsed now so a
+	// later pass can compare; one that does not parse as CAs only stops
+	// reloads of ca.crt (the boot pool stays), as before this.
+	if mark, err := loaded.filesMark(); err == nil {
+		if cas, err := parseCAs(caBytes); err == nil {
+			loaded.live.Store(&liveTLS{pool: pool, pem: caBytes, cas: cas, cert: &loaded.nodeCert, mark: mark})
+		} else {
+			loaded.caPath = ""
+		}
+	}
 	return loaded, nil
 }
 
@@ -421,7 +447,7 @@ func (t *ClusterTLS) serverConfig() *tls.Config {
 			return t.certificateForHandshake()
 		},
 		ClientAuth: tls.RequireAndVerifyClientCert,
-		ClientCAs:  t.caPool,
+		ClientCAs:  t.roots(),
 		MinVersion: tls.VersionTLS12,
 		// With role pins, no session tickets: a resumed session would carry
 		// the chains checked when it began. Go runs VerifyConnection on a
@@ -454,7 +480,7 @@ func (t *ClusterTLS) clientConfig() *tls.Config {
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			return t.certificateForHandshake()
 		},
-		RootCAs:    t.caPool,
+		RootCAs:    t.roots(),
 		MinVersion: tls.VersionTLS12,
 		// Decouple cert verification from network address: every node cert
 		// carries the same fixed SAN (clusterServerName), so dialing by IP or
@@ -472,9 +498,10 @@ func (t *ClusterTLS) clientConfig() *tls.Config {
 	return cfg
 }
 
-// certificateForHandshake reloads an atomically replaced node.crt/node.key on
-// the next TLS handshake. Existing connections drain naturally; malformed,
-// expired, wrong-usage, or wrong-node replacements fail closed.
+// certificateForHandshake reloads an atomically replaced node.crt/node.key
+// (and ca.crt, tls_reload.go) on the next TLS handshake. Existing
+// connections drain naturally; malformed, expired, wrong-usage, or
+// wrong-node replacements fail closed.
 func (t *ClusterTLS) certificateForHandshake() (*tls.Certificate, error) {
 	if t == nil {
 		return nil, errors.New("cluster tls: unavailable")
@@ -482,53 +509,7 @@ func (t *ClusterTLS) certificateForHandshake() (*tls.Certificate, error) {
 	if t.certPath == "" || t.keyPath == "" {
 		return &t.nodeCert, nil
 	}
-	certInfo, err := os.Stat(t.certPath)
-	if err != nil {
-		return t.lastGoodCertificate(fmt.Errorf("cluster tls: stat node certificate: %w", err))
-	}
-	keyInfo, err := os.Stat(t.keyPath)
-	if err != nil {
-		return t.lastGoodCertificate(fmt.Errorf("cluster tls: stat node key: %w", err))
-	}
-	mark := fmt.Sprintf("%d:%d:%v:%d:%d:%v",
-		certInfo.ModTime().UnixNano(), certInfo.Size(), certInfo.Sys(),
-		keyInfo.ModTime().UnixNano(), keyInfo.Size(), keyInfo.Sys())
-	t.certMu.RLock()
-	if mark == t.certMark {
-		cert := t.current.Load()
-		t.certMu.RUnlock()
-		if cert != nil {
-			return cert, nil
-		}
-		return &t.nodeCert, nil
-	}
-	t.certMu.RUnlock()
-
-	cert, err := tls.LoadX509KeyPair(t.certPath, t.keyPath)
-	if err != nil {
-		return t.lastGoodCertificate(fmt.Errorf("cluster tls: reload node keypair: %w", err))
-	}
-	nodeID, expiry, chains, err := verifyClusterNodeCertificate(&cert, t.caPool)
-	if err != nil {
-		return t.lastGoodCertificate(err)
-	}
-	// A renewed certificate the pins refuse would be refused by every
-	// peer: keep the last good one, which still works until it expires,
-	// and let the reload counter page.
-	if p := t.pins.Load(); p != nil {
-		if err := p.check(chains); err != nil {
-			return t.lastGoodCertificate(fmt.Errorf("cluster tls: rotated certificate fails the ca pins file: %w", err))
-		}
-	}
-	if nodeID != t.nodeID {
-		return t.lastGoodCertificate(fmt.Errorf("cluster tls: rotated certificate identity %q does not match node id %q", nodeID, t.nodeID))
-	}
-	t.certMu.Lock()
-	t.current.Store(&cert)
-	t.certMark = mark
-	t.certMu.Unlock()
-	clusterMTLSCertNotAfterUnix.Set(expiry.Unix())
-	return &cert, nil
+	return t.reload()
 }
 
 // lastGoodCertificate keeps new handshakes available while an operator is in

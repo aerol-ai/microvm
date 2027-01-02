@@ -351,6 +351,9 @@ type Cluster struct {
 	caKeyFetchAfter func(time.Duration) <-chan time.Time
 	// caPinsStop ends the role-pins file poll (ca_pins.go), nil without it.
 	caPinsStop context.CancelFunc
+	// tlsReloadStop ends the TLS files' poll (tls_reload.go), nil without
+	// files.
+	tlsReloadStop context.CancelFunc
 
 	// Rollouts (rollout*.go, upgrade_*.go): the node side of an upgrade
 	// step, the release-file server, the leader's driver and its loop.
@@ -730,6 +733,10 @@ func (c *Cluster) startJoinService() {
 		}
 	}
 	c.caPinsStop = c.tls.startPinsWatch()
+	// ca.crt is read again as it moves to a renewed root (#2797); each
+	// move is an audit record.
+	c.tls.setAnchorAudit(func(ev AnchorReload) { c.recordUpgradeAudit(anchorAuditEvent(c.nodeID, ev)) })
+	c.tlsReloadStop = c.tls.startReloadWatch()
 }
 
 func (c *Cluster) SelfNodeID() string { return c.nodeID }
@@ -2809,6 +2816,9 @@ func (c *Cluster) Close() error {
 	}
 	if c.caPinsStop != nil {
 		c.caPinsStop()
+	}
+	if c.tlsReloadStop != nil {
+		c.tlsReloadStop()
 	}
 	if c.rolloutStop != nil {
 		c.rolloutStop()

@@ -49,10 +49,10 @@ func (c *Cluster) subCATrust() (subCATrust, error) {
 	if c.subCATrustHook != nil {
 		return c.subCATrustHook(), nil
 	}
-	if c.tls == nil || c.tls.caPool == nil {
+	if c.tls == nil || c.tls.roots() == nil {
 		return subCATrust{}, errors.New("cluster: no cluster TLS to check a sub-CA against")
 	}
-	tr := subCATrust{roots: c.tls.caPool, self: c.tls.selfLeaf()}
+	tr := subCATrust{roots: c.tls.roots(), self: c.tls.selfLeaf()}
 	if p := c.tls.currentPins(); p != nil {
 		tr.pins = p.orchestrator
 	}
