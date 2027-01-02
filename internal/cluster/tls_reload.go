@@ -223,21 +223,35 @@ func pairSum(certPEM, keyPEM []byte) [sha256.Size]byte {
 	return out
 }
 
-// reload is one pass: when a file changed, it reads all three, checks
-// them together and swaps them in as one; otherwise it returns the
-// certificate in force. A pass that fails keeps the last good state.
-func (t *ClusterTLS) reload() (*tls.Certificate, error) {
+// reload is a pass at a handshake, an Accept or a dial (reloadPass).
+func (t *ClusterTLS) reload() (*tls.Certificate, error) { return t.reloadPass(false) }
+
+// reloadPass is one pass: when a file changed, it reads all three, checks
+// them together and swaps in what passed; otherwise it returns the
+// certificate in force.
+//
+// A pass that refuses something keeps the last good state and remembers
+// the files' mark (badMark). A handshake, an Accept or a dial then only
+// stats the files: it reads them again only at a new mark. The timer
+// (retry) reads a refused mark again once a minute, for a refusal that
+// time clears (a renewed copy a moment ahead of this clock). So a refused
+// file costs each connection three stats, never a read and a parse.
+//
+// A refused ca.crt does not hold node.crt and node.key back: they move
+// under the pool in force, as before #2797, so cert-manager's renewal of
+// the node certificate still lands while ca.crt waits for a person.
+func (t *ClusterTLS) reloadPass(retry bool) (*tls.Certificate, error) {
 	mark, err := t.filesMark()
 	if err != nil {
 		return t.lastGoodCertificate(err)
 	}
-	if cert, ok := t.unchanged(mark); ok {
+	if cert, ok := t.settled(mark, retry); ok {
 		return cert, nil
 	}
 	t.reloadMu.Lock()
 	defer t.reloadMu.Unlock()
 	// Again under the lock: another handshake may have just done it.
-	if cert, ok := t.unchanged(mark); ok {
+	if cert, ok := t.settled(mark, retry); ok {
 		return cert, nil
 	}
 	pool, caPEM, cas := t.caPool, t.caPEM, []*x509.Certificate(nil)
@@ -245,41 +259,35 @@ func (t *ClusterTLS) reload() (*tls.Certificate, error) {
 		pool, caPEM, cas = l.pool, l.pem, l.cas
 	}
 	var moved []AnchorReload
+	var caErr error
 	if t.caPath != "" {
-		raw, err := os.ReadFile(t.caPath)
-		if err != nil {
-			return t.lastGoodCertificate(fmt.Errorf("cluster tls: read ca: %w", err))
-		}
-		if !bytes.Equal(raw, caPEM) {
-			if cas == nil {
-				if cas, err = parseCAs(caPEM); err != nil {
-					return t.lastGoodCertificate(fmt.Errorf("cluster tls: the loaded ca: %w", err))
-				}
-			}
-			next, err := parseCAs(raw)
+		raw, err := t.read(t.caPath)
+		switch {
+		case err != nil:
+			caErr = fmt.Errorf("cluster tls: read ca: %w", err)
+		case !bytes.Equal(raw, caPEM):
+			next, mv, err := nextCAs(cas, caPEM, raw)
 			if err != nil {
-				return t.lastGoodCertificate(fmt.Errorf("cluster tls: reload ca: %w", err))
-			}
-			if moved, err = anchorMoves(cas, next, time.Now()); err != nil {
-				return t.lastGoodCertificate(fmt.Errorf("cluster tls: reload ca: %w", err))
+				caErr = err
+				break
 			}
 			pool = x509.NewCertPool()
 			for _, c := range next {
 				pool.AddCert(c)
 			}
-			caPEM, cas = raw, next
+			caPEM, cas, moved = raw, next, mv
 			for i := range moved {
 				moved[i].File = t.caPath
 			}
 		}
 	}
-	certPEM, err := os.ReadFile(t.certPath)
+	certPEM, err := t.read(t.certPath)
 	if err != nil {
-		return t.lastGoodCertificate(fmt.Errorf("cluster tls: reload node keypair: %w", err))
+		return t.refuse(mark, fmt.Errorf("cluster tls: reload node keypair: %w", err))
 	}
-	keyPEM, err := os.ReadFile(t.keyPath)
+	keyPEM, err := t.read(t.keyPath)
 	if err != nil {
-		return t.lastGoodCertificate(fmt.Errorf("cluster tls: reload node keypair: %w", err))
+		return t.refuse(mark, fmt.Errorf("cluster tls: reload node keypair: %w", err))
 	}
 	sum := pairSum(certPEM, keyPEM)
 	if l := t.live.Load(); l != nil && len(moved) == 0 && bytes.Equal(caPEM, l.pem) && sum == l.pairSum {
@@ -292,37 +300,47 @@ func (t *ClusterTLS) reload() (*tls.Certificate, error) {
 		t.certMu.Lock()
 		t.live.Store(&next)
 		t.certMark = mark
+		t.badMark = ""
 		t.certMu.Unlock()
+		if caErr != nil {
+			return t.refuse(mark, caErr)
+		}
 		return l.cert, nil
 	}
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return t.lastGoodCertificate(fmt.Errorf("cluster tls: reload node keypair: %w", err))
+		return t.refuse(mark, fmt.Errorf("cluster tls: reload node keypair: %w", err))
 	}
 	// The proof before the swap: this node's own certificate verifies
 	// under the pool it is about to trust.
 	nodeID, expiry, chains, err := verifyClusterNodeCertificate(&cert, pool)
 	if err != nil {
-		return t.lastGoodCertificate(err)
+		return t.refuse(mark, err)
 	}
 	// A renewed certificate the pins refuse would be refused by every
 	// peer: keep the last good one, which still works until it expires,
 	// and let the reload counter page.
 	if p := t.pins.Load(); p != nil {
 		if err := p.check(chains); err != nil {
-			return t.lastGoodCertificate(fmt.Errorf("cluster tls: rotated certificate fails the ca pins file: %w", err))
+			return t.refuse(mark, fmt.Errorf("cluster tls: rotated certificate fails the ca pins file: %w", err))
 		}
 	}
 	if nodeID != t.nodeID {
-		return t.lastGoodCertificate(fmt.Errorf("cluster tls: rotated certificate identity %q does not match node id %q", nodeID, t.nodeID))
+		return t.refuse(mark, fmt.Errorf("cluster tls: rotated certificate identity %q does not match node id %q", nodeID, t.nodeID))
 	}
 	t.ourPools.Store(pool, struct{}{})
 	t.certMu.Lock()
 	t.live.Store(&liveTLS{pool: pool, pem: caPEM, cas: cas, cert: &cert, pairSum: sum, mark: mark})
 	t.current.Store(&cert)
 	t.certMark = mark
+	t.badMark = ""
 	t.certMu.Unlock()
 	clusterMTLSCertNotAfterUnix.Set(expiry.Unix())
+	if caErr != nil {
+		// node.crt moved under the pool in force; ca.crt stays refused,
+		// and the timer reads it again.
+		_, _ = t.refuse(mark, caErr)
+	}
 	if len(moved) > 0 {
 		if at, err := earliestPEMCertificateExpiry(caPEM); err == nil {
 			clusterMTLSCANotAfterUnix.Set(at.Unix())
@@ -339,6 +357,71 @@ func (t *ClusterTLS) reload() (*tls.Certificate, error) {
 		}
 	}
 	return &cert, nil
+}
+
+// settled is the certificate in force when a pass at mark has nothing to
+// do: the files still have the mark of the last good pass, or the mark a
+// pass refused (unless retry: the timer reads that again).
+func (t *ClusterTLS) settled(mark string, retry bool) (*tls.Certificate, bool) {
+	t.certMu.RLock()
+	bad := t.badMark != "" && t.badMark == mark
+	t.certMu.RUnlock()
+	if !bad {
+		return t.unchanged(mark)
+	}
+	if retry {
+		return nil, false
+	}
+	if l := t.live.Load(); l != nil {
+		return l.cert, true
+	}
+	if cert := t.current.Load(); cert != nil {
+		return cert, true
+	}
+	return &t.nodeCert, true
+}
+
+// refuse keeps what is in force for a pass at mark that refused err: the
+// mark is remembered, so only a new one (or the timer) reads the files
+// again. Each refusal counts once (lastGoodCertificate) and is logged the
+// first time for its mark.
+func (t *ClusterTLS) refuse(mark string, err error) (*tls.Certificate, error) {
+	t.certMu.Lock()
+	first := t.badMark != mark
+	t.badMark = mark
+	t.certMu.Unlock()
+	if first && t.logger != nil {
+		t.logger.Warn("cluster tls: a changed TLS file was refused; the last good certificate and CA pool stay in force", "err", err)
+	}
+	return t.lastGoodCertificate(err)
+}
+
+// read reads one of the node's TLS files (readFile in tests).
+func (t *ClusterTLS) read(path string) ([]byte, error) {
+	if t.readFile != nil {
+		return t.readFile(path)
+	}
+	return os.ReadFile(path)
+}
+
+// nextCAs checks raw, a new ca.crt, against cas (caPEM parsed, when it
+// has been) and names what moved.
+func nextCAs(cas []*x509.Certificate, caPEM, raw []byte) ([]*x509.Certificate, []AnchorReload, error) {
+	if cas == nil {
+		var err error
+		if cas, err = parseCAs(caPEM); err != nil {
+			return nil, nil, fmt.Errorf("cluster tls: the loaded ca: %w", err)
+		}
+	}
+	next, err := parseCAs(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cluster tls: reload ca: %w", err)
+	}
+	moved, err := anchorMoves(cas, next, time.Now())
+	if err != nil {
+		return nil, nil, fmt.Errorf("cluster tls: reload ca: %w", err)
+	}
+	return next, moved, nil
 }
 
 // unchanged is the certificate in force when the files still have mark.
@@ -393,7 +476,7 @@ func (t *ClusterTLS) watchReload(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			_, _ = t.certificateForHandshake()
+			_, _ = t.reloadPass(true)
 		}
 	}
 }

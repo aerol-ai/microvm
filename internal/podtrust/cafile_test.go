@@ -113,6 +113,50 @@ func TestCAFileReloads(t *testing.T) {
 	}
 }
 
+// A refused file is read again at the same mark only after caFileRetry:
+// a renewed copy that starts a little ahead of this clock is refused at
+// first and taken once its start has come, with no change to the file.
+func TestCAFileRetriesARefusedFile(t *testing.T) {
+	key := ecKey(t)
+	path := filepath.Join(t.TempDir(), WorkerCAFile)
+	old := caCopy(t, key, 1, time.Now().Add(time.Hour), true)
+	writeCA(t, path, old, 1)
+	f, err := NewCAFile(path, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := f.Pool()
+	start := time.Now().Add(10 * time.Minute)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "cell root"},
+		NotBefore: start, NotAfter: start.Add(100 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, MaxPathLen: 1,
+		KeyUsage: x509.KeyUsageCertSign, SubjectKeyId: []byte{4, 2},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCA(t, path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 2)
+	if f.Pool() != boot {
+		t.Fatal("a copy ten minutes ahead was taken")
+	}
+	refused := f.refusedAt
+	if refused.IsZero() {
+		t.Fatal("the refusal was not kept")
+	}
+	// Within caFileRetry: not read again (the refusal's time stays).
+	f.now = func() time.Time { return refused.Add(caFileRetry / 2) }
+	if f.Pool() != boot || !f.refusedAt.Equal(refused) {
+		t.Fatal("a refused file was read again before caFileRetry")
+	}
+	// Past it, and past the copy's start: read again and taken.
+	f.now = func() time.Time { return start.Add(time.Minute) }
+	if f.Pool() == boot || !f.refusedAt.IsZero() {
+		t.Fatal("the copy was not taken once its start had come")
+	}
+}
+
 // A file whose first content is not a CA bundle, or no path, is trusted
 // as given and never read again; a file with no certificate is refused.
 func TestNewCAFile(t *testing.T) {

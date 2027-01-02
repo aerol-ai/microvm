@@ -132,6 +132,13 @@ type ClusterTLS struct {
 	// swapped as one. nil until the first.
 	live     atomic.Pointer[liveTLS]
 	reloadMu sync.Mutex
+	// badMark is the files' mark a pass refused something at, under
+	// certMu: only a new mark, or the timer, reads them again
+	// (tls_reload.go reloadPass).
+	badMark string
+	// readFile reads the TLS files in tests (to count the reads); nil in
+	// production: os.ReadFile.
+	readFile func(string) ([]byte, error)
 	// ourPools are the CA pools this node trusted, so withRoots swaps only
 	// those for the current one.
 	ourPools sync.Map

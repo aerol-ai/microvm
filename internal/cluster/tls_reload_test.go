@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -207,6 +208,14 @@ func TestClusterTLSReloadRefusesOtherCAFiles(t *testing.T) {
 		{"the path length lifted", func(*x509.Certificate) []byte {
 			return certsPEMOf(p.root(later, nil, func(c *x509.Certificate) { c.MaxPathLen = -1 }))
 		}},
+		// Narrower, so no wider: still refused while the node runs, since
+		// its proof is its own chain only (subcawire.SameLimits).
+		{"the path length cut", func(*x509.Certificate) []byte {
+			return certsPEMOf(p.root(later, nil, func(c *x509.Certificate) { c.MaxPathLen, c.MaxPathLenZero = 0, true }))
+		}},
+		{"a key usage dropped", func(*x509.Certificate) []byte {
+			return certsPEMOf(p.root(later, nil, func(c *x509.Certificate) { c.KeyUsage = x509.KeyUsageCertSign }))
+		}},
 		{"not a CA", func(*x509.Certificate) []byte {
 			return certsPEMOf(p.root(later, nil, func(c *x509.Certificate) { c.IsCA, c.MaxPathLen = false, -1 }))
 		}},
@@ -283,6 +292,154 @@ func TestClusterTLSReloadIsOnePass(t *testing.T) {
 	l := ct.live.Load()
 	if got == bootCert || l.cert != got || l.pool == boot || ct.roots() != l.pool {
 		t.Fatal("a good pass must swap the pool and the certificate together")
+	}
+}
+
+// countReads makes ct count its reads of the TLS files.
+func countReads(ct *ClusterTLS) *atomic.Int64 {
+	var n atomic.Int64
+	ct.readFile = func(path string) ([]byte, error) {
+		n.Add(1)
+		return os.ReadFile(path)
+	}
+	return &n
+}
+
+// A connection reads no file unless the files changed: in the steady
+// state, and after a refused change, each handshake, Accept and dial is
+// three stats. A refused mark is read once, counted once, and read again
+// only by the timer or at a new mark.
+func TestClusterTLSReloadReadsARefusedMarkOnce(t *testing.T) {
+	p := newAnchorPKI(t)
+	other := newAnchorPKI(t)
+	dir := p.anchorNode("node-a", p.root(time.Now().Add(time.Hour), nil, nil))
+	ct, err := loadClusterTLS(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := countReads(ct)
+	cfg := ct.serverConfig()
+	connect := func(n int) {
+		t.Helper()
+		for range n {
+			if _, err := ct.certificateForHandshake(); err != nil {
+				t.Fatal(err)
+			}
+			_ = ct.withRoots(cfg)
+		}
+	}
+	connect(50)
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("the steady state read the files %d times", n)
+	}
+	failures := clusterTLSReloadFailures.Value()
+	writeTLSFiles(t, dir, map[string][]byte{tlsCAFile: certsPEMOf(other.root(time.Now().Add(100*time.Hour), nil, nil))})
+	connect(50)
+	if n := reads.Load(); n != 3 {
+		t.Fatalf("100 passes over a refused mark read %d files; want one pass (3)", n)
+	}
+	if d := clusterTLSReloadFailures.Value() - failures; d != 1 {
+		t.Fatalf("a refused mark counted %d failures; want 1", d)
+	}
+	// The timer reads it again (a refusal time may clear).
+	if _, err := ct.reloadPass(true); err != nil {
+		t.Fatal(err)
+	}
+	if n := reads.Load(); n != 6 {
+		t.Fatalf("the timer's pass read %d files in all; want 6", n)
+	}
+	// A new mark is read at the next connection, and a good one is taken.
+	renewed := p.root(time.Now().Add(100*time.Hour), nil, nil)
+	writeTLSFiles(t, dir, map[string][]byte{tlsCAFile: certsPEMOf(renewed)})
+	connect(1)
+	if !slices.Equal(ct.bundle(), certsPEMOf(renewed)) {
+		t.Fatal("a good ca.crt after a refused one was not taken")
+	}
+	before := reads.Load()
+	connect(20)
+	if _, err := ct.reloadPass(true); err != nil {
+		t.Fatal(err)
+	}
+	if n := reads.Load(); n != before {
+		t.Fatalf("after a good pass, connections and the timer read %d more files", n-before)
+	}
+}
+
+// The timer takes what a handshake would not read again: a pass refused
+// for a moment (here a read that failed once) is retried at the same mark.
+func TestClusterTLSReloadTimerRetriesARefusedMark(t *testing.T) {
+	p := newAnchorPKI(t)
+	dir := p.anchorNode("node-a", p.root(time.Now().Add(time.Hour), nil, nil))
+	ct, err := loadClusterTLS(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := ct.roots()
+	fail := true
+	ct.readFile = func(path string) ([]byte, error) {
+		if fail && path == ct.certPath {
+			return nil, os.ErrPermission
+		}
+		return os.ReadFile(path)
+	}
+	writeTLSFiles(t, dir, map[string][]byte{tlsCAFile: certsPEMOf(p.root(time.Now().Add(100*time.Hour), nil, nil))})
+	if _, err := ct.certificateForHandshake(); err != nil || ct.roots() != boot {
+		t.Fatalf("a pass that could not read node.crt must keep the pool: %v", err)
+	}
+	fail = false
+	if _, err := ct.certificateForHandshake(); err != nil || ct.roots() != boot {
+		t.Fatalf("a handshake must not read a refused mark again: %v", err)
+	}
+	if _, err := ct.reloadPass(true); err != nil || ct.roots() == boot {
+		t.Fatalf("the timer must read the refused mark again and take it: %v", err)
+	}
+}
+
+// A refused ca.crt does not hold the node's own certificate back:
+// cert-manager's renewal of node.crt, on the same key or a new one, lands
+// under the pool in force, and ca.crt stays refused.
+func TestClusterTLSReloadRotatesTheNodeCertificateWhileCAIsRefused(t *testing.T) {
+	p := newAnchorPKI(t)
+	other := newAnchorPKI(t)
+	old := p.root(time.Now().Add(time.Hour), nil, nil)
+	dir := p.anchorNode("node-a", old)
+	ct, err := loadClusterTLS(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, bootCert := ct.roots(), ct.live.Load().cert
+	failures := clusterTLSReloadFailures.Value()
+	certPEM, keyPEM := p.node("node-a", old, p.key)
+	writeTLSFiles(t, dir, map[string][]byte{
+		tlsCAFile:       certsPEMOf(other.root(time.Now().Add(100*time.Hour), nil, nil)),
+		tlsNodeCertFile: certPEM, tlsNodeKeyFile: keyPEM,
+	})
+	got, err := ct.certificateForHandshake()
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(certPEM)
+	if got == bootCert || !slices.Equal(got.Certificate[0], block.Bytes) {
+		t.Fatal("the renewed node certificate did not land while ca.crt was refused")
+	}
+	if ct.roots() != boot || !slices.Equal(ct.bundle(), certsPEMOf(old)) {
+		t.Fatal("the refused ca.crt was taken")
+	}
+	if d := clusterTLSReloadFailures.Value() - failures; d != 1 {
+		t.Fatalf("the refused ca.crt counted %d failures; want 1", d)
+	}
+	// ca.crt is still refused: handshakes do not read it, the timer does.
+	reads := countReads(ct)
+	for range 10 {
+		if again, err := ct.certificateForHandshake(); err != nil || again != got {
+			t.Fatalf("a handshake after it: %v", err)
+		}
+	}
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("handshakes read %d files", n)
+	}
+	if _, err := ct.reloadPass(true); err != nil || reads.Load() != 3 || ct.roots() != boot {
+		t.Fatalf("the timer's pass: %v, %d reads, pool moved %v", err, reads.Load(), ct.roots() != boot)
 	}
 }
 
@@ -489,11 +646,16 @@ func TestClusterTLSReloadFailsClosed(t *testing.T) {
 			t.Fatalf("an unchanged second pass: %v", err)
 		}
 		// A loaded ca.crt that is not a CA bundle: the pass cannot compare,
-		// so it keeps what it has.
+		// so it keeps the pool it has, and counts the refusal. The node
+		// certificate still moves, under that pool.
 		bad := &ClusterTLS{caPool: boot.caPool, caPEM: []byte("junk"), nodeCert: boot.nodeCert, nodeID: "node-a",
 			certPath: boot.certPath, keyPath: boot.keyPath, caPath: boot.caPath}
-		if _, err := bad.certificateForHandshake(); err == nil && bad.live.Load() != nil {
-			t.Fatal("a pass over a loaded ca.crt that does not parse must not swap")
+		failures := clusterTLSReloadFailures.Value()
+		if _, err := bad.certificateForHandshake(); err != nil || bad.roots() != boot.caPool || string(bad.bundle()) != "junk" {
+			t.Fatalf("a pass over a loaded ca.crt that does not parse must keep its pool: %v", err)
+		}
+		if clusterTLSReloadFailures.Value() != failures+1 {
+			t.Fatal("the refused ca.crt must count one failure")
 		}
 	})
 	t.Run("a boot ca.crt that is not all CAs", func(t *testing.T) {

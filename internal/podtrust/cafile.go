@@ -36,10 +36,18 @@ type CAFile struct {
 
 	mu   sync.Mutex
 	mark string
-	raw  []byte
-	cas  []*x509.Certificate
-	pool atomic.Pointer[x509.CertPool]
+	// refusedAt is when the file at mark was refused; zero when it was
+	// taken. The same file is read again only after caFileRetry.
+	refusedAt time.Time
+	raw       []byte
+	cas       []*x509.Certificate
+	pool      atomic.Pointer[x509.CertPool]
 }
+
+// caFileRetry is how long a refused file waits before it is read again at
+// the same mark: a copy refused for a moment (one that starts a little
+// ahead of this clock) is taken then, with no change to the file.
+const caFileRetry = time.Minute
 
 // NewCAFile is the worker CA read from path, raw its content as read at
 // start. It reads no file: raw is what was read. A bundle whose
@@ -70,12 +78,12 @@ func (f *CAFile) Pool() *x509.CertPool {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if mark == f.mark {
+	if mark == f.mark && (f.refusedAt.IsZero() || f.now().Sub(f.refusedAt) < caFileRetry) {
 		return f.pool.Load()
 	}
 	if err := f.take(mark); err != nil {
 		// Kept: the loaded pool still works until the old copy ends.
-		f.mark = mark
+		f.mark, f.refusedAt = mark, f.now()
 	}
 	return f.pool.Load()
 }
@@ -87,7 +95,7 @@ func (f *CAFile) take(mark string) error {
 		return err
 	}
 	if bytes.Equal(raw, f.raw) {
-		f.mark = mark
+		f.mark, f.refusedAt = mark, time.Time{}
 		return nil
 	}
 	next, err := subcawire.ParseCABundle(raw)
@@ -102,7 +110,7 @@ func (f *CAFile) take(mark string) error {
 		pool.AddCert(c)
 	}
 	f.pool.Store(pool)
-	f.raw, f.cas, f.mark = raw, next, mark
+	f.raw, f.cas, f.mark, f.refusedAt = raw, next, mark, time.Time{}
 	return nil
 }
 
