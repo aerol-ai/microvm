@@ -3121,6 +3121,10 @@ while any of these is true. The condition's message says which.
 - An upgrade's rollout runs, or the cell does not yet run `spec.version`.
 - A server is held for maintenance.
 - The operator cannot read the leader's rollout, or the cell's members.
+- The pod templates the operator reads are not the ones
+  `spec.podTemplatesDigest` names (#2803): a `helm upgrade` still being
+  applied, or the ConfigMap edited by hand. `ServerPodsCurrent` says
+  `TemplatesNotCurrent`. Apply the chart again to clear it.
 
 Reason `Stuck`, with a `CellLimitsStuck` Warning event: the operator
 restarted the server, and its new pod still runs the old caps. Something
@@ -3180,6 +3184,18 @@ A cell that already runs with `linkEndpoints` restarts nothing when the
 operator is upgraded to one that compares them: its servers already
 have them. `CellLimitsInSync` then shows `True` on that cell, where it
 was not set before.
+
+The chart's own server settings go through the same roll when the cell
+asks for it (#2803): `cluster.servers.resources`, identity, audit, the
+agent-sandbox API and the rest of the list in the docs
+(kubernetes/values, "When a value reaches running pods"). On any cell
+with servers, the operator compares each running server with the chart
+and reports it in the `ServerPodsCurrent` condition (reason `Drift`,
+with the servers and the settings, never a value). With
+`cluster.chartSettingsRoll.servers: roll` it also makes each such
+server again, in this roll, with the same events; a cell with its own
+servers then shows `CellLimitsInSync` too. With `report`, the default,
+nothing restarts.
 
 The lab switch for one shared key ring
 (`controlOnly.insecureSharedRing`, the annotation

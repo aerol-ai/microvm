@@ -167,7 +167,7 @@ kubectl -n <namespace> wait aerolcluster/<cluster> --for=condition=CellLimitsInS
 kubectl -n <namespace> get aerolcluster/<cluster> -o jsonpath='{.metadata.generation} {.status.conditions[?(@.type=="CellLimitsInSync")].observedGeneration} {.status.joinProxy}{"\n"}'
 ```
 
-The two numbers must match. While a restart waits (an upgrade is running, or a server is held for maintenance), the condition is `False` with the reason `Waiting` and says why.
+The two numbers must match. While a restart waits (an upgrade is running, or a server is held for maintenance), the condition is `False` with the reason `Waiting` and says why. After a `helm upgrade`, a restart also waits while the pod templates the operator reads are not yet the ones the chart wrote: the `ServerPodsCurrent` condition then says `TemplatesNotCurrent`.
 
 When you take the settings off, use the pod check in [Before you roll back to an older release](#before-you-roll-back-to-an-older-release) instead. If the servers then carry no other limits or settings, the operator removes `CellLimitsInSync` at the end, instead of setting it `True`.
 
@@ -187,7 +187,11 @@ If a cell's name and namespace are so long that a server's gossip record cannot 
 
 #### On Kubernetes, a cell with its own servers
 
-The chart puts the settings in the server pod template. A server takes them only when its pod is made again. Make each server's pod again, one at a time, and the leader last:
+The chart puts the settings in the server pod template. A server takes them only when its pod is made again. The `AerolCluster`'s `ServerPodsCurrent` condition names the servers that still run other join settings than the chart's.
+
+With `cluster.chartSettingsRoll.servers: roll`, the operator makes each such server again for you, one at a time, the leader last: wait until `CellLimitsInSync` is `True` and its `observedGeneration` equals the `AerolCluster`'s `metadata.generation`. Each step rolls by itself, with no check of the order, so finish each of the three steps on every server before you start the next. While `ServerPodsCurrent` says `TemplatesNotCurrent`, no server restarts yet.
+
+With `report`, the default, make each server's pod again yourself, one at a time, and the leader last:
 
 ```bash title="For each server pod, one at a time, the leader last"
 kubectl -n <namespace> delete pod <cluster>-server-<n>
@@ -203,7 +207,7 @@ So before you roll back the servers or the operator to a release older than this
 
 - **On machines:** restart every server without `SB_CLUSTER_JOIN_TRUSTED_PROXIES` and `SB_CLUSTER_JOIN_PROXY_HEADER` in `/etc/sandboxd/sandboxd.env`, one at a time and the leader last. It is done when `aerolvm get nodes` shows each one `Ready` again.
 - **On Kubernetes, a control-only cell:** the operator takes the servers back through the steps and restarts them. Wait until `status.joinProxy` and `status.joinProxyTarget` are both empty, then run the pod check below. Do not wait for `CellLimitsInSync` here. It turns `True` at the end only if the servers also carry other limits or settings. Otherwise the operator removes it, and a `kubectl wait` for it only times out.
-- **On Kubernetes, a cell with its own servers:** the operator sets no `CellLimitsInSync` and no `status.joinProxyTarget` here. Make each server pod again, one at a time, the leader last (as above), then run the pod check below.
+- **On Kubernetes, a cell with its own servers:** the operator sets no `status.joinProxyTarget` here, and `CellLimitsInSync` only with `cluster.chartSettingsRoll.servers: roll`. With `roll`, the operator makes each server again; with `report`, make each server pod again yourself, one at a time, the leader last (as above). Then run the pod check below.
 
 On both kinds of Kubernetes cell, the way back is done when the pod check lists every server pod with nothing after its name. An empty `status.joinProxy` alone is no sign: it is empty as soon as one server runs no join settings, while others still do. The pods show what each server was made with:
 
