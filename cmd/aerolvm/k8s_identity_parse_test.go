@@ -1,7 +1,16 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/scanner"
+	"go/token"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -177,4 +186,165 @@ func FuzzK8sIdentityFileMatchesTheServerParser(f *testing.F) {
 			t.Fatalf("sandboxd: %v; the install: %v\n%q", serverErr, cliErr, doc)
 		}
 	})
+}
+
+// The differential test above catches a change to a rule both parsers
+// have. These two catch what it cannot: a key or a rule sandboxd gains
+// that the copy does not have yet.
+
+// k8sYAMLKeys is every key path a type decodes from YAML, with its kind:
+// "issuers[].clients.cli string", and so on.
+func k8sYAMLKeys(t reflect.Type, prefix string, out map[string]string) {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		for i := range t.NumField() {
+			f := t.Field(i)
+			name, _, _ := strings.Cut(f.Tag.Get("yaml"), ",")
+			if name == "" || name == "-" {
+				continue
+			}
+			k8sYAMLKeys(f.Type, prefix+"."+name, out)
+		}
+	case reflect.Slice:
+		k8sYAMLKeys(t.Elem(), prefix+"[]", out)
+	case reflect.Map:
+		k8sYAMLKeys(t.Elem(), prefix+"{}", out)
+	default:
+		out[prefix] = t.Kind().String()
+	}
+}
+
+// The copy's file types decode the same keys, of the same kinds, as
+// sandboxd's: a key sandboxd adds, drops or retypes fails here, so the
+// copy cannot refuse (KnownFields) a file sandboxd takes, or take one it
+// refuses.
+func TestK8sIdentityFileKeysMatchTheServer(t *testing.T) {
+	server, cli := map[string]string{}, map[string]string{}
+	k8sYAMLKeys(reflect.TypeFor[identity.File](), "", server)
+	k8sYAMLKeys(reflect.TypeFor[k8sIdentityFileDoc](), "", cli)
+	if len(server) < 20 {
+		t.Fatalf("only %d keys in identity.File: the walk is broken", len(server))
+	}
+	for k, kind := range server {
+		if cli[k] != kind {
+			t.Errorf("sandboxd's identity file has %s (%s); the install's copy has %q: update k8sIdentityFileDoc in cmd/aerolvm/k8s_identity_parse.go", k, kind, cli[k])
+		}
+	}
+	for k := range cli {
+		if _, ok := server[k]; !ok {
+			t.Errorf("the install's copy has %s, which sandboxd's identity file does not: update k8sIdentityFileDoc in cmd/aerolvm/k8s_identity_parse.go", k)
+		}
+	}
+}
+
+// k8sIdentityRulesHash is the SHA-256 of sandboxd's identity file rules
+// (internal/identity/identityfile.go) as tokens, with no comments or
+// layout: the functions, types and limits k8sParseIdentityFile copies.
+const k8sIdentityRulesHash = "3c951bd3302ffd1d5ebfa079d370d0a97df84419c0e3902647912eb10c7488aa"
+
+// k8sIdentityRules is what the hash covers, by name.
+var k8sIdentityRules = []string{
+	// The functions.
+	"Parse", "parseIssuer", "parseBinding", "parseMCP", "validScope", "checkHTTPSURL", "displayName", "validSlug",
+	// The file types.
+	"File", "FileIssuer", "FileBinding", "FileMCP",
+	// The limits.
+	"FileVersion", "MaxFileBytes", "maxDisplayNameRunes", "maxIssuerNameLen", "maxTeamNameLen", "maxMaxTokenLifetime",
+	"mcpPath", "maxMCPScopes", "maxMCPScopeBytes",
+}
+
+// k8sIdentityRulesSum hashes the named declarations of the Go file at
+// path, token by token: comments, spacing and line breaks do not count,
+// and no other declaration does.
+func k8sIdentityRulesSum(t *testing.T, path string) string {
+	t.Helper()
+	src, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]ast.Node{}
+	for _, d := range f.Decls {
+		switch d := d.(type) {
+		case *ast.FuncDecl:
+			if d.Recv == nil {
+				found[d.Name.Name] = d
+			}
+		case *ast.GenDecl:
+			for _, s := range d.Specs {
+				switch s := s.(type) {
+				case *ast.TypeSpec:
+					found[s.Name.Name] = s
+				case *ast.ValueSpec:
+					for _, n := range s.Names {
+						found[n.Name] = s
+					}
+				}
+			}
+		}
+	}
+	h := sha256.New()
+	for _, name := range k8sIdentityRules {
+		n, ok := found[name]
+		if !ok {
+			t.Fatalf("%s has no %s: sandboxd's identity rules changed; update cmd/aerolvm/k8s_identity_parse.go to match, then k8sIdentityRules", path, name)
+		}
+		start, end := fset.Position(n.Pos()).Offset, fset.Position(n.End()).Offset
+		var s scanner.Scanner
+		s.Init(fset.AddFile("", -1, end-start), src[start:end], nil, 0)
+		fmt.Fprintf(h, "%s:", name)
+		for {
+			_, tok, lit := s.Scan()
+			if tok == token.EOF {
+				break
+			}
+			// Semicolons are line breaks, which do not count.
+			if tok != token.SEMICOLON {
+				fmt.Fprintf(h, " %s %s", tok, lit)
+			}
+		}
+		fmt.Fprintln(h)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// A tripwire on sandboxd's identity rules: any change to them, a new rule
+// most of all, fails here until the install's copy is checked against
+// it. The differential test cannot find a rule the copy lacks and its
+// table never tries.
+func TestK8sIdentityRulesArePinned(t *testing.T) {
+	path := filepath.Join("..", "..", "internal", "identity", "identityfile.go")
+	if got := k8sIdentityRulesSum(t, path); got != k8sIdentityRulesHash {
+		t.Fatalf("sandboxd's identity rules changed: update cmd/aerolvm/k8s_identity_parse.go to match, then this hash (k8sIdentityRulesHash = %q)", got)
+	}
+	// The hash sees tokens only: the same rules written with other
+	// comments and layout hash the same, and one changed token does not.
+	src, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	relaid := strings.ReplaceAll(string(src), "\n\tif ", "\n\t// a comment\n\n\tif ")
+	changed := strings.Replace(string(src), "maxMCPScopes     = 16", "maxMCPScopes     = 17", 1)
+	if changed == string(src) || relaid == string(src) {
+		t.Fatal("the test's edits no longer apply to identityfile.go")
+	}
+	for name, body := range map[string]string{"relaid.go": relaid, "changed.go": changed} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := k8sIdentityRulesSum(t, filepath.Join(dir, "relaid.go")); got != k8sIdentityRulesHash {
+		t.Error("a comment and a blank line changed the hash")
+	}
+	if got := k8sIdentityRulesSum(t, filepath.Join(dir, "changed.go")); got == k8sIdentityRulesHash {
+		t.Error("a changed limit kept the hash")
+	}
 }

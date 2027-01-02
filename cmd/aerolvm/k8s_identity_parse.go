@@ -29,8 +29,11 @@ import (
 // token verifier's JOSE libraries. So the rules are copied here, and
 // TestK8sIdentityFileMatchesTheServerParser runs this and the server's
 // parser over a table of files, and their one-line mutations, and fails
-// on any file that one takes and the other refuses. A rule changed in
-// internal/identity/identityfile.go must change here too.
+// on any file that one takes and the other refuses. Two more tests catch
+// what that table cannot: TestK8sIdentityFileKeysMatchTheServer fails on a
+// key sandboxd adds, drops or retypes, and TestK8sIdentityRulesArePinned
+// on any change to sandboxd's rules (a hash of their tokens). A rule
+// changed in internal/identity/identityfile.go must change here too.
 
 // k8sIdentityFileDoc is internal/identity.File, field for field: the same
 // types, so the same YAML decodes, or fails, the same way.
