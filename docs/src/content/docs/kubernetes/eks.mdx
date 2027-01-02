@@ -16,7 +16,7 @@ It takes about 25 minutes, mostly while AWS builds the EKS cluster. AerolVM itse
 </Aside>
 
 <Aside>
-**A cell that Aerol manages?** The stack's managed mode installs the cell with `aerolvm k8s install --managed`, the same command you can run on any other Kubernetes, such as k3s. See [Managed cell on your own Kubernetes](/kubernetes/managed-cell/). Managed mode needs a release newer than 0.8.1.
+**A cell that Aerol manages?** The stack's managed mode installs the cell with `aerolvm k8s install --managed`, the same command you can run on any other Kubernetes, such as k3s. See [Managed cell on your own Kubernetes](/kubernetes/managed-cell/). Managed mode needs a release newer than 0.8.1. Give it your identity file too: see [Sign in on a managed stack](#sign-in-on-a-managed-stack).
 </Aside>
 
 ## What the stack makes
@@ -112,6 +112,18 @@ export SB_API_URL=http://127.0.0.1:21212
 ```
 
 Apps inside the cluster use `http://aerolvm-gateway.aerolvm-system:21212` instead. To reach the API from outside with your own domain and HTTPS, see [HTTPS and networking](/kubernetes/networking/).
+
+### Sign in on a managed stack
+
+A managed cell has no admin token, and Aerol makes no API tokens for it. Your own gateways make them, for someone who signed in at a gateway with your identity provider. So the stack needs your [identity file](/enterprise/sso/#step-2-write-the-identity-file), in **Your identity file in S3 (who may sign in)**:
+
+- Give the `s3://` address of the file, in an S3 bucket this account can read, such as `s3://my-bucket/aerolvm/identity.yaml`. The file holds no secret.
+- It needs a release newer than 0.8.3.
+- Without it, nobody can sign in to the cell, and nobody can make its first API token. The **NoSignIn** output says so.
+
+The **Outputs** tab then has a **Step2Login** command in place of **Step2Token**. Run **Step3Api**'s port-forward first, then **Step2Login**'s `aerolvm login`. Make API tokens at the gateway with `aerolvm token create`.
+
+To give a running stack an identity file, or a new one, upload it under a new key, and update the stack with that key. The same key with new content does not run the install again. If the cell was made with no identity file, then make its gateway pods again: a gateway reads the file only when its pod is made. After that update, the **InstallCheck** output names the gateway pods made before the file. Delete them one at a time. Wait until each replacement's AerolNode says `Serving` (`kubectl -n aerolvm-system get aerolnodes`) before you delete the next. The workers need no change.
 
 ## Step 3: Create a sandbox
 
@@ -276,6 +288,10 @@ The stack's **Events** tab shows which part failed. For the install itself, the 
 | A create fails with `no worker placement target available` | No worker could take it just now: none is ready yet, or all are full. Wait a minute and try again. A create that names no runtime gets gVisor, this stack's default. On AerolVM 0.7.7 and older, such a create fails this way: name the runtime, `runtime: "gvisor"`, as in [Step 3](#step-3-create-a-sandbox). |
 | A managed stack fails at `waiting for the managed cell: the cell has not linked to Aerol` | The cell did not link to Aerol in time. A stack with a public name (**The cell's public name**) or with **AWS roles for sandboxes, with no stored keys** (on by default) must link within about 40 minutes of the start of its install. Then the steps after the link still have about 10 minutes. The reason says where the link got to. Check that the cell can reach the addresses Aerol gave you with the enrollment token, then create the stack again. |
 | A managed stack fails at `waiting for the managed cell: the edge's certificate is not ready` | The cell linked, but its certificate did not arrive in time, so `https://` at its public name would serve nothing. The reason gives the certificate's state. Each new try asks for a new certificate for the same name, and Let's Encrypt gives one name at most five a week, so find the cause before you try again. |
+| A managed stack fails its input check with `IdentityFileS3Uri ... does not exist` or `is missing, or this account may not read it` | The stack looked for your identity file before it made anything, and could not read it. S3 gives the same answer for a file that is not there and one this account may not read. Check the address (the key is case-sensitive), and that the bucket lets this account read the file. On a new stack, the check tries a refused read again for about 15 seconds, while its new role's rights take hold. If they take longer, it refuses a file that is there. Nothing was made and nothing is paid yet, so create the stack again. |
+| A managed stack fails at `reading the identity file s3://...` | The installer could not copy your identity file, before it changed anything in the cluster. Check the address (the key is case-sensitive) and that the file is in a bucket this account can read. If the bucket encrypts with a KMS key of your own, the key's policy must let this account's IAM policies use it, as a key's default policy does. Then create the stack again, or update it. |
+| A managed stack fails its input check with `cannot take an identity file` | The release's CLI has no `aerolvm k8s install --identity-file`. Use a release newer than 0.8.3, or leave **Your identity file in S3 (who may sign in)** empty, and nobody can sign in. |
+| A managed stack fails at `installing AerolVM ... as a managed cell: --identity-file: ...` | The install refused your identity file. The reason says what is wrong, such as no binding that gives the admin role. Fix the file and upload it under a new key. Then create the stack again, or update it, with that key. |
 | A managed stack fails its input check with `S3 Block Public Access for this account` | Sandboxes take AWS roles with tokens that AWS checks against two public files in an S3 bucket of your account. The account's S3 Block Public Access does not allow that bucket's public policy. Nothing was made. Turn off the two settings the message names (S3 console, **Block Public Access settings for this account**), or set **AWS roles for sandboxes, with no stored keys** to `Disabled`. Then create the stack again. |
 | A managed stack fails at **IssuerSeed** after about 2 minutes, with no answer from it | The function that first fills the issuer bucket did not trust the address CloudFormation gave it for its answer, so it wrote nothing and did not answer. Its CloudWatch log has the line `refused: the ResponseURL's host is not CloudFormation's response address in this region:`, then the host. Send that line to Aerol: the function knows only the address forms CloudFormation has used so far. |
 | A managed stack fails at `waiting for the sandboxes' issuer at https://...` | The cell linked, but its S3 bucket did not serve the sandboxes' signing key in time. The cell's gateways write that key there. The reason says what was wrong. If the files could not be read, check the account's and the organization's S3 Block Public Access. If the key is missing, look at the `aerolvm-gateway` pods' logs for `identity issuer`. |

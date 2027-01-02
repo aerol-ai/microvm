@@ -278,6 +278,18 @@ item 1). It takes five inputs, and either all five are set, or none:
   It is shown once. Never put it in a URL: a URL lands in browser
   history, proxy logs and screenshots, and NoEcho does not hide it there.
 
+One more input is yours, and is not part of the five: `IdentityFileS3Uri`,
+the `s3://` address of your identity file (#2819). It lists the identity
+providers your people sign in with, and which groups get which role. A
+remote cell has no admin token, and Aerol's orchestrator makes no API
+tokens for it: its own gateways do, only for someone who signed in at one,
+or who has a token already. So without the file nobody can sign in, and
+nobody can make the cell's first token. The stack still installs the cell,
+and its `NoSignIn` output says so. The file comes from S3, not from a
+parameter: a file may be up to 1 MiB, a parameter 4096 characters, and an
+SSM parameter 4 KB (8 KB advanced). It holds no secret, so it needs no
+Secrets Manager.
+
 The input check takes a managed stack (`TestEKSStackInputCheck`, case
 "managed mode with the four addresses and a token"). It refuses a new managed
 stack when:
@@ -289,6 +301,17 @@ stack when:
 - the AerolVM release cannot trade the token. Its chart must have
   `enrollmentTokenSecret`, which 0.8.0 is the first to have
   (`check_release`);
+- `IdentityFileS3Uri` is set without managed mode, or with a release
+  whose CLI has no `k8s install --identity-file`, 0.8.3 or older
+  (`check_identity_file`);
+- the identity file's object is not there, or this account may not read
+  it, or it is over 1 MiB (`check_identity_file`, on every create and
+  update, before anything paid is made). Its role may read that one
+  object (`aerolvm-input-check-identity`). Without `s3:ListBucket`, S3
+  answers a missing key 403, like a refused one; the message says both.
+  A 403 is tried again for about 15 seconds first, while a new role's
+  policy takes hold. A policy slower than that gets a file that is there
+  refused; nothing is made or paid yet, so trying again is enough;
 - only one of `Domain` and `AcmeDnsHost` is set (`check_edge`);
 - with AWS roles for sandboxes on, this account's S3 Block Public Access
   has `BlockPublicPolicy` or `RestrictPublicBuckets` on (`check_issuer`).
@@ -308,6 +331,15 @@ With the five inputs, the installer makes the cluster a remote cell:
   workers here, and Aerol's orchestrator as theirs
   (`testdata/eks_stack/managed_install.golden`, which
   `TestEKSStackManagedInstallIsPinned` compares).
+- With `IdentityFileS3Uri`, it copies the file from S3 before it touches
+  the cluster, and gives it to `aerolvm k8s install --identity-file`,
+  which checks it and puts it in the chart values
+  (`testdata/eks_stack/managed_install_identity.golden`,
+  `TestEKSStackIdentityFileInstallCases`). A missing object, a CLI
+  without the flag, or a file the CLI refuses fails the stack with the
+  reason. Its policy `aerolvm-installer-identity` may read that one
+  object, and open it with a KMS key only through S3 and only for that
+  object or its bucket (`TestEKSStackIdentityFileParts`).
 - It guards the cell's root CA. cert-manager's own approval is off, and
   approver-policy lets only the operator get a CA under the root
   (`TestEKSStackIssuerGuardPolicies`, `TestEKSStackIssuerGuardInstall`).
@@ -326,9 +358,13 @@ With the five inputs, the installer makes the cluster a remote cell:
   cell has linked. Without one, the stack fails
   (`TestEKSStackIssuerInstallCases`).
 - It runs `aerolvm k8s verify --no-probes`: the security checks without
-  the probe sandboxes, whose API token would come from Aerol's
-  orchestrator. A CLI without `--no-probes` runs no verify. There is no
-  first sandbox. A failed verify does not fail the stack.
+  the probe sandboxes, which need an API token that only a gateway makes,
+  for someone who signed in there. A CLI without `--no-probes` runs no
+  verify. There is no first sandbox. A failed verify does not fail the
+  stack.
+- The outputs say how to sign in: `Step3Api`'s port-forward, then
+  `Step2Login`'s `aerolvm login` at the gateway. Without an identity file,
+  `NoSignIn` says that nobody can sign in, and how to add one.
 
 | Part | What it is for |
 |---|---|
@@ -355,6 +391,17 @@ With the five inputs, the installer makes the cluster a remote cell:
   update that changes `Domain` or `AcmeDnsHost` on a running stack
   (`check_edge`): the cell's certificate and load balancer are for that
   name. For another name, make a new stack.
+- **An identity file added later needs the gateways made again.** Upload
+  it under a new key and update the stack with that key: the installer
+  runs again and puts it in the chart values. The same key with new
+  content changes no property, so the installer does not run. A cell made
+  with no file then needs its gateway pods made again, one at a time,
+  each after the last one's replacement says `Serving`: a gateway reads
+  the Helm file only if its pod was made with it, and the operator does
+  not make running pods again for a settings change (#2803). The first
+  one made again signs the file; the other gateways and the workers take
+  that version as they are (`TestHelmFileAddedAfterAnInstallWithNone` in
+  `internal/service`).
 - **AWS roles for sandboxes stay on.** The input check refuses turning
   `SandboxCloudIdentity` off on a running stack (`check_issuer`): every
   role that trusts the sandboxes' issuer would stop working.
@@ -458,8 +505,10 @@ input it leaves out goes back to its default).
   runs the installer as a remote cell against stub tools and compares it
   with `testdata/eks_stack/managed_install.golden`;
   `eks_stack_issuer_guard_test.go` checks the guard on the root CA,
-  `eks_stack_edge_test.go` the public edge, and
-  `eks_stack_sandbox_issuer_test.go` the sandboxes' issuer. `requirements-cfn-lint.txt`
+  `eks_stack_edge_test.go` the public edge,
+  `eks_stack_sandbox_issuer_test.go` the sandboxes' issuer, and
+  `eks_stack_identity_file_test.go` the identity file (with
+  `testdata/eks_stack/managed_install_identity.golden`). `requirements-cfn-lint.txt`
   pins cfn-lint with hashes: `pip install --require-hashes -r
   packaging/eks/requirements-cfn-lint.txt`. Without cfn-lint the cfn-lint
   test skips on a laptop; CI installs it, so there it runs.

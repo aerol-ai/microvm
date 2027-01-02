@@ -482,7 +482,7 @@ func scriptPin(t *testing.T, script, name string) string {
 func TestEKSStackInstallerEdgePolicy(t *testing.T) {
 	stack := eksStack(t)
 	pols := node(stack, "Resources", "InstallerRole", "Properties", "Policies")
-	if pols == nil || len(pols.Content) != 4 || len(pols.Content[2].Content) != 3 {
+	if pols == nil || len(pols.Content) != 5 || len(pols.Content[2].Content) != 3 {
 		t.Fatalf("InstallerRole has no edge policy: %s", shown(pols))
 	}
 	p := pols.Content[2].Content[1]

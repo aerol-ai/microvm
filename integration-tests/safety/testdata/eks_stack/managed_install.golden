@@ -516,4 +516,4 @@ aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers
 ---- respond
 SUCCESS
 AerolVM 0.8.2 is running and linked to Aerol.
-passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login to test the sandboxes' walls
+passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login at a gateway to test the sandboxes' walls

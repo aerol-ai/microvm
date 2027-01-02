@@ -151,12 +151,26 @@ func TestInstallerHarnessRunsForTheCLIItTests(t *testing.T) {
 		"k8s_uninstall.go": "k8sHasCRD",                 // the cert-manager and approver-policy CRDs
 		"k8s_nodes.go":     "k8sReadNodes",              // the pool the values size
 		"k8s_edge.go":      "k8sNodeServiceAccount",     // the node account the ring pod runs as
+		"k8s_identity.go":  "planIdentity",              // the identity file (--identity-file, #2819)
 	} {
 		if !regexp.MustCompile(`(?m)^(func (\([^)]*\) )?` + fn + `[\[(]|var ` + fn + ` =)`).MatchString(readRepoFile(t, "cmd", "aerolvm", file)) {
 			t.Errorf("cmd/aerolvm/%s no longer declares %s: find where it went, and put that file in the filter", file, fn)
 		}
 		if !regexp.MustCompile(`\b` + fn + `\(`).MatchString(installSrc.String()) {
 			t.Errorf("the install (k8s_install*.go) no longer calls %s: if cmd/aerolvm/%s no longer matters to it, take it out of the filter", fn, file)
+		}
+		read["cmd/aerolvm/"+file] = true
+	}
+	// One step further: the identity file check runs sandboxd's rules,
+	// copied into their own file.
+	for file, via := range map[string][2]string{
+		"k8s_identity_parse.go": {"k8s_identity.go", "k8sParseIdentityFile"},
+	} {
+		if !regexp.MustCompile(`(?m)^func ` + via[1] + `\(`).MatchString(readRepoFile(t, "cmd", "aerolvm", file)) {
+			t.Errorf("cmd/aerolvm/%s no longer declares %s: find where it went, and put that file in the filter", file, via[1])
+		}
+		if !regexp.MustCompile(`\b` + via[1] + `\(`).MatchString(readRepoFile(t, "cmd", "aerolvm", via[0])) {
+			t.Errorf("cmd/aerolvm/%s no longer calls %s: if cmd/aerolvm/%s no longer matters to the install, take it out of the filter", via[0], via[1], file)
 		}
 		read["cmd/aerolvm/"+file] = true
 	}
