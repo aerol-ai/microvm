@@ -160,7 +160,7 @@ A change is on every server when:
 - the `AerolCluster`'s `CellLimitsInSync` condition is `True`, and its `observedGeneration` equals the `AerolCluster`'s `metadata.generation`;
 - and `status.joinProxy` shows the ranges and the mode you set.
 
-`status.joinProxy` is set only while every server is up and says it runs those settings. Its absence means "not ready".
+`status.joinProxy` is set only while every server is up and says it runs those settings. Its absence means "not ready", or no settings at all.
 
 ```bash title="Wait until every server runs the join settings"
 kubectl -n <namespace> wait aerolcluster/<cluster> --for=condition=CellLimitsInSync --timeout=30m
@@ -168,6 +168,8 @@ kubectl -n <namespace> get aerolcluster/<cluster> -o jsonpath='{.metadata.genera
 ```
 
 The two numbers must match. While a restart waits (an upgrade is running, or a server is held for maintenance), the condition is `False` with the reason `Waiting` and says why.
+
+When you take the settings off, use the pod check in [Before you roll back to an older release](#before-you-roll-back-to-an-older-release) instead. If the servers then carry no other limits or settings, the operator removes `CellLimitsInSync` at the end, instead of setting it `True`.
 
 The operator also tells the link routers when to send the header. It does this with the label `aerolvm.io/join-proxy-header` on the cell's link Service (`<cluster>-link`):
 
@@ -183,8 +185,6 @@ The steps on the way (`optional` before `required`, the wider ranges before the 
 
 If a cell's name and namespace are so long that a server's gossip record cannot keep its token, the `JoinProxyHeaderTaken` condition says `NamesTooLong`, and the label never comes on. Use a shorter name.
 
-Before you roll back to a release older than this one, the servers or the operator (a `helm rollback` too), take the settings off first (the way back above). Then wait until no server runs join settings: `status.joinProxy` and `status.joinProxyTarget` are empty and `CellLimitsInSync` is `True`. An older sandboxd reads no header at all. An older operator does not keep the label or the steps: it takes the label off, and a server it makes runs no join settings, so under `required` the routers' joins are refused.
-
 #### On Kubernetes, a cell with its own servers
 
 The chart puts the settings in the server pod template. A server takes them only when its pod is made again. Make each server's pod again, one at a time, and the leader last:
@@ -193,7 +193,26 @@ The chart puts the settings in the server pod template. A server takes them only
 kubectl -n <namespace> delete pod <cluster>-server-<n>
 ```
 
-The operator makes the pod again from its disk, with the new settings. Wait until `aerolvm get nodes` shows that server `Ready` again before the next one. `status.joinProxy` on the `AerolCluster` shows the settings once every server runs them. An empty `status.joinProxy` means "not ready yet", never "off".
+The operator makes the pod again from its disk, with the new settings. Wait until `aerolvm get nodes` shows that server `Ready` again before the next one. `status.joinProxy` on the `AerolCluster` shows the settings once every server runs them. It is empty until then, so an empty `status.joinProxy` does not mean "off".
+
+#### Before you roll back to an older release
+
+An older sandboxd reads no PROXY header at all: a join that carries one fails there. An older operator keeps neither the label nor the steps. It takes the label off, so the link routers stop sending the header, and a server that still runs `required` then refuses their joins. A server it makes runs no join settings.
+
+So before you roll back the servers or the operator to a release older than this one, a `helm rollback` too, take the join settings off (the way back above). Then wait until no server runs them. What to wait for depends on how you run the servers:
+
+- **On machines:** restart every server without `SB_CLUSTER_JOIN_TRUSTED_PROXIES` and `SB_CLUSTER_JOIN_PROXY_HEADER` in `/etc/sandboxd/sandboxd.env`, one at a time and the leader last. It is done when `aerolvm get nodes` shows each one `Ready` again.
+- **On Kubernetes, a control-only cell:** the operator takes the servers back through the steps and restarts them. Wait until `status.joinProxy` and `status.joinProxyTarget` are both empty, then run the pod check below. Do not wait for `CellLimitsInSync` here. It turns `True` at the end only if the servers also carry other limits or settings. Otherwise the operator removes it, and a `kubectl wait` for it only times out.
+- **On Kubernetes, a cell with its own servers:** the operator sets no `CellLimitsInSync` and no `status.joinProxyTarget` here. Make each server pod again, one at a time, the leader last (as above), then run the pod check below.
+
+On both kinds of Kubernetes cell, the way back is done when the pod check lists every server pod with nothing after its name. An empty `status.joinProxy` alone is no sign: it is empty as soon as one server runs no join settings, while others still do. The pods show what each server was made with:
+
+```bash title="Each server pod and the ranges it runs: done when none has any"
+kubectl -n <namespace> get pods -l app.kubernetes.io/component=server,aerolvm.io/cluster=<cluster> \
+  -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.containers[*].env[?(@.name=="SB_CLUSTER_JOIN_TRUSTED_PROXIES")].value}{"\n"}{end}'
+```
+
+If it lists no pod at all, the namespace or the cell name is wrong: that is not "done".
 
 ## The enrollment credential
 
