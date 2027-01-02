@@ -248,7 +248,15 @@ To test the sandboxes' walls too, run `aerolvm k8s verify --namespace aerolvm-sy
 A cell installed with no identity file takes one in two steps:
 
 1. Add the file to your values file, as in [Step 2](#step-2-install), and run the install again with it.
-2. Make the gateway pods again. A gateway pod reads the identity file only when it is made, and the operator does not make running pods again when a setting changes ([#2803](https://github.com/aerol-ai/microvm/issues/2803) tracks that). Delete the gateway pods one at a time. Wait until the replacement's AerolNode says `Serving` before you delete the next one. If you delete them all at once, the API and every sandbox link go down until they are back.
+2. Make the gateway pods again. A gateway pod reads the identity file only when it is made. The operator compares each running gateway with the chart, and the `AerolCluster`'s `GatewayPodsCurrent` condition names the gateways made before the file:
+
+   ```bash title="Your machine"
+   kubectl -n aerolvm-system get aerolcluster/aerolvm -o jsonpath='{.status.conditions[?(@.type=="GatewayPodsCurrent")].reason}{": "}{.status.conditions[?(@.type=="GatewayPodsCurrent")].message}{"\n"}'
+   ```
+
+   By default the operator only reports them (`cluster.chartSettingsRoll.gateways: report`). To have it replace them, set `cluster.chartSettingsRoll.gateways: roll` in your values and run the install again. It makes a new gateway first, then the old one goes, at most one per `cluster.chartSettingsRoll.gatewayReplaceEvery` (72 hours unless you set it). The first new gateway signs the file, so people can sign in once it serves. With three gateways, the last one goes about six days later, and `aerolvm k8s verify` warns about the old ones until then; a lower `gatewayReplaceEvery` (at least `1h`) goes faster, but each new gateway issues its custom domains' certificates again. See [When a value reaches running pods](/kubernetes/values/#when-a-value-reaches-running-pods).
+
+   To replace them yourself instead, delete the gateway pods one at a time. Wait until the replacement's AerolNode says `Serving` before you delete the next one. If you delete them all at once, the API and every sandbox link go down until they are back.
 
    ```bash title="Your machine"
    kubectl -n aerolvm-system get aerolnodes
