@@ -145,6 +145,12 @@ type k8sInstallOptions struct {
 	vaultCA                    []byte
 	kmsKey, awsRegion, kmsRole string
 
+	// identityFile is --identity-file, checked (k8sCheckIdentityFile):
+	// the issuers people sign in with and their role bindings. It goes in
+	// the chart values; identityCheck says what it holds.
+	identityFile  []byte
+	identityCheck k8sIdentityCheck
+
 	domain, acmeDNSHost string
 	gatewayService      string // "" keeps what the values say
 	zones               []string
@@ -231,6 +237,9 @@ type k8sInstaller struct {
 	// looked. The record says "created" only once this run made it.
 	nsNew, workerNSNew bool
 	chartVals          map[string]any
+	// noIdentity: neither --identity-file nor your values give an
+	// identity file, so nobody can sign in (planIdentity).
+	noIdentity bool
 }
 
 func (i *k8sInstaller) step(format string, args ...any) {
@@ -388,6 +397,11 @@ func (i *k8sInstaller) install(ctx context.Context) error {
 			return fmt.Errorf("%s: %w", s.what, err)
 		}
 	}
+	if i.noIdentity {
+		// Said again at the end, where it is read: the check's line
+		// scrolled away long before.
+		i.step("warning: %s", k8sNoIdentityWarning)
+	}
 	return nil
 }
 
@@ -416,6 +430,9 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 		return err
 	}
 	if err := k8sRefuseKeyStoreValues(cust, o.keyStore); err != nil {
+		return err
+	}
+	if err := i.planIdentity(cust); err != nil {
 		return err
 	}
 	// Two cert-manager controllers are refused here, before the record,
@@ -1489,6 +1506,10 @@ func (i *k8sInstaller) managedValues() string {
 	var b strings.Builder
 	q := k8sYAMLString
 	b.WriteString("mode: cluster\nidentity:\n  enabled: true\n")
+	if len(o.identityFile) > 0 {
+		// Quoted as one scalar: the file's own text cannot break this one.
+		fmt.Fprintf(&b, "  file:\n    content: %s\n", q(string(o.identityFile)))
+	}
 	if o.keyStore == "awskms" {
 		// The gateways' and workers' accounts reach KMS through IRSA.
 		fmt.Fprintf(&b, "audit:\n  credentials:\n    serviceAccount:\n      create: true\n      annotations: { eks.amazonaws.com/role-arn: %s }\n", q(o.kmsRole))
@@ -1868,7 +1889,8 @@ func (i *k8sInstaller) waitEdge(ctx context.Context) error {
 }
 
 // verify runs aerolvm k8s verify --no-probes: its probe sandboxes need an
-// API token, and a remote cell's come from Aerol's orchestrator.
+// API token, and a remote cell's gateways make those only for someone who
+// signed in there, which nobody has yet.
 func (i *k8sInstaller) verify(ctx context.Context) error {
 	o := i.o
 	if o.noVerify {

@@ -495,9 +495,10 @@ It exits 1 if any rule fails:
 - with the edge on, your domain and its wildcard point at the edge's load balancer, and the edge certificate covers both with 14 days or more left (see [DNS and certificates](/kubernetes/dns-and-certificates/));
 - a runc and a gVisor sandbox cannot reach the worker, another pod, or the Kubernetes API.
 
-Two rows can warn, with `WARN`. A warning does not fail the run.
+Three rows can warn, with `WARN`. A warning does not fail the run.
 
 - The edge certificate's chain must lead to a root that the machine running verify trusts. A warning is expected with a private CA that your clients trust.
+- On a remote cell, a gateway with API tokens on and no identity file warns. If no gateway has the file, nobody can sign in to the cell: with no identity provider to sign in with, no gateway will make its first API token. See [Sign in and make a sandbox](/kubernetes/managed-cell/#step-3-sign-in-and-make-a-sandbox). A gateway reads the file only when its pod is made, so a gateway made before you added the file warns too, even after the install ran again with it. Delete those gateway pods one at a time, and wait until each replacement's AerolNode says `Serving` before the next. The workers need no change. A gateway that takes the file's path from a Secret or a ConfigMap is a `SKIP`, since verify cannot read it.
 - The operator's rights warn when your kubectl context cannot read the RBAC objects.
 
 The network test runs a command inside each test sandbox. It skips a runtime, with `SKIP` and a warning, in two cases:
